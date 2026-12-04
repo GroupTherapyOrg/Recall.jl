@@ -7,6 +7,7 @@
 
 A strongly typed, reactive database framework for Julia. Write your tables, queries, mutations, and live browser subscriptions in one language, backed locally by SQLite or PostgreSQL and deployable alongside [Therapy.jl](https://github.com/GroupTherapyOrg/Therapy.jl) and [snapshot.show](https://snapshot.show).
 
+[![CI](https://github.com/GroupTherapyOrg/Recall.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/GroupTherapyOrg/Recall.jl/actions/workflows/CI.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.md)
 
 </div>

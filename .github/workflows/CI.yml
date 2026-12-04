@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.12'
+        os:
+          - ubuntu-latest
+          - macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+      - name: Verify SQLite extension (RecallSQLiteExt)
+        run: |
+          julia --project=. -e '
+            using Pkg
+            Pkg.activate(; temp=true)
+            Pkg.develop(path=".")
+            Pkg.add("SQLite")
+            using Recall, SQLite, Test
+
+            @table struct CiItem
+                id::Id{CiItem}
+                title::String
+                done::Bool = false
+                @index by_done (done)
+            end
+            sc = Recall.Schema(CiItem)
+            b = Recall.sqlite_backend(":memory:", sc)
+            @query auth=:public function ci_list(ctx::QueryCtx)::Vector{CiItem}
+                return query(ctx, CiItem, :by_done; eq=(false,), limit=10)
+            end
+            @mutation auth=:public function ci_add(ctx::MutationCtx, title::String)::CiItem
+                return insert!(ctx, CiItem; title=title, done=false)
+            end
+            fadd = Recall.get_function_def(Recall.default_registry(), :mutation, :ci_add)
+            flist = Recall.get_function_def(Recall.default_registry(), :query, :ci_list)
+            Recall.run_mutation(b, sc, fadd, "persisted-in-sqlite")
+            qr = Recall.run_query(b, sc, flist)
+            @test length(qr.result) == 1
+            @test qr.result[1].title == "persisted-in-sqlite"
+            println("RecallSQLiteExt CI check passed!")
+          '
