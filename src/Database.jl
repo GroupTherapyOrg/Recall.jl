@@ -174,8 +174,41 @@ function query(
     eq_vals = Any[lower_value(v, :sqlite) for v in eq]
     rlo = range === nothing ? nothing : lower_value(range[1], :sqlite)
     rhi = range === nothing ? nothing : lower_value(range[2], :sqlite)
-    push!(ctx.read_set.entries, ReadEntry(td.name, String(ix.name), eq_vals, rlo, rhi))
+    entry = ReadEntry(td.name, String(ix.name), eq_vals, rlo, rhi)
+    push!(ctx.read_set.entries, entry)
     raw_rows = backend_query(ctx.backend, td, ix, eq_vals, rlo, rhi, order, limit)
+    if ctx isa MutationCtx && !isempty(ctx.pending_rows)
+        has_table_pending = any(k -> k[1] == td.name, keys(ctx.pending_rows))
+        if has_table_pending
+            merged = Dict{String, Dict{String, Any}}()
+            for r in raw_rows
+                rid = String(Base.get(r, "id", ""))
+                merged[rid] = r
+            end
+            for ((tname, rid), prow) in ctx.pending_rows
+                tname == td.name || continue
+                if prow === nothing
+                    delete!(merged, rid)
+                elseif _row_matches_read_entry(prow, td, entry)
+                    merged[rid] = prow
+                else
+                    delete!(merged, rid)
+                end
+            end
+            raw_rows = collect(values(merged))
+            sort!(raw_rows; lt = (a, b) -> begin
+                for col in ix.columns
+                    c = _compare_sql_val(Base.get(a, String(col), nothing), Base.get(b, String(col), nothing))
+                    c != 0 && return order === :asc ? (c < 0) : (c > 0)
+                end
+                cid = _compare_sql_val(Base.get(a, "id", ""), Base.get(b, "id", ""))
+                return order === :asc ? (cid < 0) : (cid > 0)
+            end)
+            if length(raw_rows) > limit
+                raw_rows = raw_rows[1:limit]
+            end
+        end
+    end
     ctx.rows_read += max(1, length(raw_rows))
     ctx.rows_read > ctx.max_rows_read && throw(RecallError(:query_too_expensive, "Exceeded max rows_read ($(ctx.max_rows_read))"; status = 422))
     out = Vector{T}(undef, length(raw_rows))
@@ -191,10 +224,22 @@ struct PageResult{T}
     has_more::Bool
 end
 
+function _inclusive_hi_bound(val)
+    val === nothing && return nothing
+    if val isa Integer
+        return val == typemax(typeof(val)) ? nothing : val + one(val)
+    elseif val isa AbstractFloat
+        return isfinite(val) ? nextfloat(Float64(val)) : nothing
+    elseif val isa AbstractString
+        return String(val) * "\0"
+    end
+    return nothing
+end
+
 """
     paginate(ctx, Table, index_name; eq=(), cursor=nothing, order=:asc, limit=50) -> PageResult{Table}
 
-Keyset cursor pagination (`LIMIT limit + 1`) over any declared index.
+Strict keyset cursor pagination (`(tail_col, id)`) over any declared index.
 """
 function paginate(
     ctx::AnyDbCtx,
@@ -208,19 +253,61 @@ function paginate(
     (1 <= limit <= 500) || throw(RecallError(:invalid_limit, "paginate limit must be between 1 and 500"))
     td = ctx.schema[T]
     ix = _validate_index_query(td, index_name, eq, nothing)
-    range_bounds = if cursor !== nothing && !isempty(cursor)
-        cval = String(Base64.base64decode(String(cursor)))
-        order === :asc ? (cval, nothing) : (nothing, cval)
-    else
-        nothing
+    tail_idx = min(length(eq) + 1, length(ix.columns))
+    tail_col = ix.columns[tail_idx]
+    tail_cdef = first(c for c in td.columns if c.name === tail_col)
+    has_range_col = length(eq) < length(ix.columns)
+
+    c_tail_storage = nothing
+    c_id = nothing
+    range_bounds = nothing
+    if cursor !== nothing && !isempty(cursor)
+        parsed = try
+            raw = String(Base64.base64decode(String(cursor)))
+            JSON.parse(raw)
+        catch
+            throw(RecallError(:invalid_cursor, "Malformed pagination cursor"; status = 400))
+        end
+        if !(parsed isa AbstractDict) || !haskey(parsed, "id") || !haskey(parsed, "v")
+            throw(RecallError(:invalid_cursor, "Invalid pagination cursor payload"; status = 400))
+        end
+        c_id = String(parsed["id"])
+        lifted_v = lift_value(tail_cdef.julia_type, parsed["v"])
+        c_tail_storage = lower_value(lifted_v, :sqlite)
+        if has_range_col && c_tail_storage !== nothing
+            range_bounds = if order === :asc
+                (lifted_v, nothing)
+            else
+                (nothing, _inclusive_hi_bound(c_tail_storage))
+            end
+        end
     end
-    rows = query(ctx, T, index_name; eq = eq, range = range_bounds, order = order, limit = limit + 1)
+
+    fetch_limit = cursor !== nothing && !isempty(cursor) ? min(1000, limit + 17) : (limit + 1)
+    rows = query(ctx, T, index_name; eq = eq, range = range_bounds, order = order, limit = fetch_limit)
+    if c_id !== nothing
+        filtered = T[]
+        for r in rows
+            rv = lower_value(getfield(r, tail_col), :sqlite)
+            rid = r.id.val
+            cmp_v = _compare_sql_val(rv, c_tail_storage)
+            after = if order === :asc
+                (cmp_v > 0) || (cmp_v == 0 && rid > c_id)
+            else
+                (cmp_v < 0) || (cmp_v == 0 && rid < c_id)
+            end
+            after && push!(filtered, r)
+        end
+        rows = filtered
+    end
     has_more = length(rows) > limit
     items = has_more ? rows[1:limit] : rows
     next_cur = if has_more && !isempty(items)
         last_item = items[end]
-        tail_col = ix.columns[min(length(eq) + 1, length(ix.columns))]
-        Base64.base64encode(string(lower_value(getfield(last_item, tail_col), :wire)))
+        Base64.base64encode(JSON.json(Dict{String, Any}(
+            "v" => lower_value(getfield(last_item, tail_col), :wire),
+            "id" => last_item.id.val,
+        )))
     else
         nothing
     end
@@ -256,7 +343,12 @@ function patch!(ctx::MutationCtx, row::T; kwargs...)::T where {T}
     length(ctx.write_set.ops) >= ctx.max_writes && throw(RecallError(:write_limit_exceeded, "Exceeded max writes per mutation ($(ctx.max_writes))"))
     td = ctx.schema[T]
     kw = Dict{Symbol, Any}(kwargs)
+    isempty(kw) && return row
     haskey(kw, :id) && throw(RecallError(:immutable_id, "Cannot mutate primary key `id` via patch!"))
+    valid_cols = Set{Symbol}(col.name for col in td.columns)
+    for k in keys(kw)
+        (k in valid_cols) || throw(RecallError(:unknown_column, "Table `$(td.name)` has no column `$k`"; status = 400))
+    end
     vals = Any[]
     patch_dict = Dict{String, Any}()
     for col in td.columns
@@ -296,9 +388,12 @@ function Base.delete!(ctx::MutationCtx, ::Type{T}, id::Id{T})::Nothing where {T}
 end
 Base.delete!(ctx::MutationCtx, row::T) where {T} = Base.delete!(ctx, T, row.id)
 
-# Backend protocol methods implemented by MemoryBackend, RecallSQLiteExt, RecallPostgresExt
+# Backend protocol methods implemented by MemoryBackend, RecallSQLiteExt
 function backend_version(::AbstractRecallBackend)::Int64
     error("backend_version not implemented")
+end
+function backend_with_snapshot(f::Function, b::AbstractRecallBackend)
+    return f(backend_version(b))
 end
 function backend_get(::AbstractRecallBackend, ::TableDef, ::String)::Union{Nothing, Dict{String, Any}}
     error("backend_get not implemented")

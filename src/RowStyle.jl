@@ -6,13 +6,16 @@
 
 struct RecallRowStyle <: StructUtils.StructStyle end
 
+"""Trait returning `true` only for types declared with `@table struct ...`."""
+_is_recall_table(::Type) = false
+
 # Convert raw driver cell values into target Julia field type `T`.
 function lift_value(::Type{T}, val) where {T}
     if val === nothing || val === missing
         if Nothing <: T
             return nothing
         end
-        throw(RecallError(:null_violation, "Unexpected NULL/missing for non-nullable type $T"))
+        throw(RecallError(:null_violation, "Unexpected NULL/missing for non-nullable type $T"; status = 400))
     end
     if Nothing <: T
         inner = Base.nonnothingtype(T)
@@ -20,39 +23,87 @@ function lift_value(::Type{T}, val) where {T}
     end
     if T === Bool
         val isa Bool && return val
-        val isa Integer && return val != 0
-        val isa AbstractString && return lowercase(val) in ("true", "1", "t")
-        throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Bool"))
+        if val isa Integer
+            val == 0 && return false
+            val == 1 && return true
+            throw(RecallError(:type_mismatch, "Cannot lift integer $val to Bool (expected 0 or 1)"; status = 400))
+        end
+        if val isa AbstractString
+            lv = lowercase(strip(val))
+            lv in ("true", "1", "t") && return true
+            lv in ("false", "0", "f") && return false
+            throw(RecallError(:type_mismatch, "Cannot lift string \"$val\" to Bool"; status = 400))
+        end
+        throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Bool"; status = 400))
     elseif T === Int32
-        return Int32(val isa AbstractString ? parse(Int32, val) : val)
+        try
+            return Int32(val isa AbstractString ? parse(Int32, strip(val)) : val)
+        catch
+            throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Int32"; status = 400))
+        end
     elseif T === Int64
-        return Int64(val isa AbstractString ? parse(Int64, val) : val)
+        try
+            return Int64(val isa AbstractString ? parse(Int64, strip(val)) : val)
+        catch
+            throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Int64"; status = 400))
+        end
     elseif T === Float64
-        return check_finite(Float64(val isa AbstractString ? parse(Float64, val) : val))
+        f = try
+            Float64(val isa AbstractString ? parse(Float64, strip(val)) : val)
+        catch
+            throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Float64"; status = 400))
+        end
+        return check_finite(f)
     elseif T === String
+        val isa AbstractString || throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to String"; status = 400))
         return String(val)
     elseif T === EpochMs
         val isa EpochMs && return val
         val isa Integer && return EpochMs(Int64(val))
         val isa Dates.DateTime && return EpochMs(val)
-        val isa AbstractString && return EpochMs(parse(Int64, val))
-        throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to EpochMs"))
+        if val isa AbstractString
+            try
+                return EpochMs(parse(Int64, strip(val)))
+            catch
+                throw(RecallError(:type_mismatch, "Cannot lift string \"$val\" to EpochMs"; status = 400))
+            end
+        end
+        throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to EpochMs"; status = 400))
     elseif T <: Id
         val isa T && return val
-        return T(String(val))
+        val isa AbstractString || throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to $T"; status = 400))
+        try
+            return T(String(val))
+        catch e
+            throw(RecallError(:type_mismatch, sprint(showerror, e); status = 400))
+        end
     elseif T <: Enum
         val isa T && return val
-        return T(Int32(val isa AbstractString ? parse(Int32, val) : val))
+        try
+            return T(Int32(val isa AbstractString ? parse(Int32, strip(val)) : val))
+        catch
+            throw(RecallError(:type_mismatch, "Cannot lift $(repr(val)) to enum $T"; status = 400))
+        end
     elseif T <: JSONValue
         val isa T && return val
         inner = T.parameters[1]
-        parsed = val isa AbstractString ? JSON.parse(val) : val
-        return T(StructUtils.make(inner, parsed, RecallRowStyle()))
+        try
+            parsed = val isa AbstractString ? JSON.parse(val) : val
+            return T(StructUtils.make(inner, parsed, RecallRowStyle()))
+        catch e
+            throw(RecallError(:type_mismatch, "Cannot lift value to $T: $(sprint(showerror, e))"; status = 400))
+        end
     elseif T === Vector{UInt8}
         val isa Vector{UInt8} && return val
         val isa AbstractVector{UInt8} && return Vector{UInt8}(val)
-        val isa AbstractString && return Base64.base64decode(val)
-        throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Vector{UInt8}"))
+        if val isa AbstractString
+            try
+                return Base64.base64decode(val)
+            catch
+                throw(RecallError(:type_mismatch, "Invalid Base64 for Vector{UInt8}"; status = 400))
+            end
+        end
+        throw(RecallError(:type_mismatch, "Cannot lift $(typeof(val)) to Vector{UInt8}"; status = 400))
     else
         return StructUtils.make(T, val, RecallRowStyle())
     end

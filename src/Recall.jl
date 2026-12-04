@@ -70,7 +70,7 @@ export RecallApp, status_payload, handle_rpc_request
 export MigrationOp, MigrationPlan, plan, compile_migration_sql, write_migration!, verify
 
 # Exports — Standalone Client
-export RecallClient, call_query, call_mutation
+export RecallClient, call_query, call_mutation, call_action
 
 # Exports — Extension Entry Points
 export sqlite_backend, postgres_backend, mount!, compile_edge_bundle, use_query, use_mutation

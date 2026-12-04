@@ -86,7 +86,14 @@ struct _QueryBinding
     kwargs::Dict{String, Any}
 end
 
+struct _MutationBinding
+    pending_sig_id::UInt64
+    err_sig_id::UInt64
+    udf_path::String
+end
+
 const _QUERY_BINDINGS = Dict{UInt64, _QueryBinding}()
+const _MUTATION_BINDINGS = Dict{UInt64, _MutationBinding}()
 
 function _pull_field_expr(FT, col_expr, row_sym)
     if FT isa Union && Nothing <: FT
@@ -116,23 +123,34 @@ function _recall_phase2_exprs(analysis, sig_idx, _island_mod)
     extra_p2 = Expr[]
     extra_keep = Expr[]
     matched = Tuple{Int, _QueryBinding}[]
+    matched_muts = Tuple{Int, Int, _MutationBinding}[]
     for sig in analysis.signals
         qb = get(_QUERY_BINDINGS, sig.id, nothing)
-        qb === nothing && continue
-        didx = get(sig_idx, qb.data_sig_id, nothing)
-        didx === nothing && continue
-        push!(matched, (didx, qb))
+        if qb !== nothing
+            didx = get(sig_idx, qb.data_sig_id, nothing)
+            didx !== nothing && push!(matched, (didx, qb))
+        end
+        mb = get(_MUTATION_BINDINGS, sig.id, nothing)
+        if mb !== nothing
+            pidx = get(sig_idx, mb.pending_sig_id, nothing)
+            eidx = get(sig_idx, mb.err_sig_id, nothing)
+            if pidx !== nothing && eidx !== nothing
+                push!(matched_muts, (pidx, eidx, mb))
+            end
+        end
     end
-    isempty(matched) && return (extra_p2, extra_keep)
+    isempty(matched) && isempty(matched_muts) && return (extra_p2, extra_keep)
 
-    push!(extra_p2, quote
-        @noinline _rc_bind_rows(qid_idx::Int32)::Int32 = ccall((:bind_rows, "recall"), Int32, (Int32,), qid_idx)
-        @noinline _rc_i32(col::Int32, row::Int32)::Int32 = ccall((:i32, "recall"), Int32, (Int32, Int32), col, row)
-        @noinline _rc_i64(col::Int32, row::Int32)::Int64 = ccall((:i64, "recall"), Int64, (Int32, Int32), col, row)
-        @noinline _rc_f64(col::Int32, row::Int32)::Float64 = ccall((:f64, "recall"), Float64, (Int32, Int32), col, row)
-        @noinline _rc_str(col::Int32, row::Int32)::_WT.WasmExternRef = ccall((:str, "recall"), _WT.WasmExternRef, (Int32, Int32), col, row)
-        @noinline _rc_is_null(col::Int32, row::Int32)::Int32 = ccall((:is_null, "recall"), Int32, (Int32, Int32), col, row)
-    end)
+    if !isempty(matched)
+        push!(extra_p2, quote
+            @noinline _rc_bind_rows(qid_idx::Int32)::Int32 = ccall((:bind_rows, "recall"), Int32, (Int32,), qid_idx)
+            @noinline _rc_i32(col::Int32, row::Int32)::Int32 = ccall((:i32, "recall"), Int32, (Int32, Int32), col, row)
+            @noinline _rc_i64(col::Int32, row::Int32)::Int64 = ccall((:i64, "recall"), Int64, (Int32, Int32), col, row)
+            @noinline _rc_f64(col::Int32, row::Int32)::Float64 = ccall((:f64, "recall"), Float64, (Int32, Int32), col, row)
+            @noinline _rc_str(col::Int32, row::Int32)::_WT.WasmExternRef = ccall((:str, "recall"), _WT.WasmExternRef, (Int32, Int32), col, row)
+            @noinline _rc_is_null(col::Int32, row::Int32)::Int32 = ccall((:is_null, "recall"), Int32, (Int32, Int32), col, row)
+        end)
+    end
 
     for (didx, qb) in matched
         T = qb.row_type
@@ -182,20 +200,58 @@ function _recall_phase2_exprs(analysis, sig_idx, _island_mod)
         push!(extra_keep, :($push_sym(Int32(0))))
         push!(extra_keep, :($err_sym()))
     end
+
+    for (pidx, eidx, _mb) in matched_muts
+        mp_sym = Symbol("_recall_mut_state_s$(pidx)")
+        mp_name = "_recall_mut_state_s$(pidx)"
+        p_setter = Symbol("_S$(pidx)")
+        e_setter = Symbol("_S$(eidx)")
+        push!(extra_p2, quote
+            Base.@ccallable $mp_name function $mp_sym(pending_flag::Int32)::Nothing
+                @noinline
+                _batch_start()
+                $p_setter()(pending_flag != Int32(0))
+                $e_setter()(_WT.from_js_string(_Therapy._wasm_dom_take_str()))
+                _batch_end()
+                return nothing
+            end
+        end)
+        push!(extra_keep, :($mp_sym(Int32(0))))
+    end
     return (extra_p2, extra_keep)
+end
+
+function _safe_script_json(val)::String
+    s = JSON.json(val)
+    s = replace(s, "<" => "\\u003c")
+    s = replace(s, ">" => "\\u003e")
+    s = replace(s, "&" => "\\u0026")
+    s = replace(s, "\u2028" => "\\u2028")
+    s = replace(s, "\u2029" => "\\u2029")
+    return s
 end
 
 function _recall_hydrate_js(analysis, sig_idx, _component_name)
     lines = String[]
     for sig in analysis.signals
         qb = get(_QUERY_BINDINGS, sig.id, nothing)
-        qb === nothing && continue
-        didx = get(sig_idx, qb.data_sig_id, nothing)
-        didx === nothing && continue
-        cols_json = JSON.json([String(fn) for fn in fieldnames(qb.row_type)])
-        kw_json = JSON.json(qb.kwargs)
-        udf_json = JSON.json(qb.udf_path)
-        push!(lines, "(function(){if(!window.__recall)return;var sub=window.__recall.subscribe($(udf_json),[],$(kw_json),function(){ex._recall_push_s$(didx)(Number(sub.qid.slice(1))|0);_io.present();},function(code,msg){_io.setStr(String((code||'error')+': '+(msg||'')));ex._recall_err_s$(didx)();_io.present();});window.__recall.setColumns(sub.qid,$(cols_json));island._therapyUnsubs.push(sub.unsub);})();")
+        if qb !== nothing
+            didx = get(sig_idx, qb.data_sig_id, nothing)
+            if didx !== nothing
+                cols_json = _safe_script_json([String(fn) for fn in fieldnames(qb.row_type)])
+                kw_json = _safe_script_json(qb.kwargs)
+                udf_json = _safe_script_json(qb.udf_path)
+                push!(lines, "(function(){if(!window.__recall)return;var sub=window.__recall.subscribe($(udf_json),[],$(kw_json),function(){ex._recall_push_s$(didx)(Number(sub.qid.slice(1))|0);_io.present();},function(code,msg){_io._st.s=String((code||'error')+': '+(msg||''));ex._recall_err_s$(didx)();_io.present();});window.__recall.setColumns(sub.qid,$(cols_json));island._therapyUnsubs.push(sub.unsub);})();")
+            end
+        end
+        mb = get(_MUTATION_BINDINGS, sig.id, nothing)
+        if mb !== nothing
+            pidx = get(sig_idx, mb.pending_sig_id, nothing)
+            if pidx !== nothing
+                udf_json = _safe_script_json(mb.udf_path)
+                push!(lines, "(function(){if(!_io._rcMutHooks)return;var _u=$(udf_json);var _fn=function(pend,errMsg){_io._st.s=errMsg?String(errMsg):'';ex._recall_mut_state_s$(pidx)(pend?1:0);_io.present();};_io._rcMutHooks.set(_u,_fn);island._therapyUnsubs.push(function(){_io._rcMutHooks.delete(_u);});})();")
+            end
+        end
     end
     return lines
 end
@@ -215,13 +271,15 @@ function recall_client_js()::String
 (function(){
   if (window.__recall) return;
   var bp = (document.documentElement.getAttribute('data-base-path') || '').replace(/\/+$/, '');
-  var ws = null, wsBase = '', nextSubId = 1, nextReqId = 1, lastSeq = 0, hiddenTimer = null, idleTimer = null;
+  var ws = null, wsBase = '', nextSubId = 1, nextReqId = 1, lastSeq = 0, lastState = 'disconnected', reconnectDelay = 1000;
+  var hiddenTimer = null, idleTimer = null, reconnectTimer = null;
   var subs = new Map(), pendingMods = [], batchTimer = null, pendingMuts = new Map();
   var colBuf = new Map(), colSchemas = new Map(), frameListeners = [], statusListeners = [];
   function emitFrame(dir, msg) {
     for (var i = 0; i < frameListeners.length; i++) { try { frameListeners[i](dir, msg); } catch {} }
   }
   function emitStatus(state) {
+    lastState = state;
     for (var i = 0; i < statusListeners.length; i++) { try { statusListeners[i](state, lastSeq); } catch {} }
   }
   function sendFrame(obj) {
@@ -230,8 +288,13 @@ function recall_client_js()::String
   }
 
   function recallBase() {
-    var el = document.querySelector('[data-recall-base]');
-    if (el) return el.getAttribute('data-recall-base').replace(/\/+$/, '');
+    var attr = document.documentElement.getAttribute('data-recall-base');
+    if (attr) {
+      var clean = String(attr).replace(/\/+$/, '');
+      if (clean.charAt(0) === '/' && clean.charAt(1) !== '/' && clean.indexOf('@') === -1 && clean.indexOf('\\') === -1) {
+        return clean;
+      }
+    }
     return bp + '/_recall';
   }
   function wsUrl() {
@@ -271,18 +334,25 @@ function recall_client_js()::String
       ws = null;
     }
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     wsBase = curBase;
     emitStatus('connecting');
-    ws = new WebSocket(wsUrl());
-    ws.onopen = function() {
+    var sock = new WebSocket(wsUrl());
+    ws = sock;
+    sock.onopen = function() {
+      if (ws !== sock) return;
+      reconnectDelay = 1000;
       resetIdle();
       emitStatus('connected');
+      // Full active subscription snapshot replaces any pre-open queued adds
+      pendingMods.length = 0;
+      if (batchTimer) { clearTimeout(batchTimer); batchTimer = null; }
       var mods = [];
       subs.forEach(function(s, qid){ mods.push({ type: 'Add', queryId: qid, udfPath: s.udfPath, args: s.args, kwargs: s.kwargs }); });
       if (mods.length) sendFrame({ type: 'ModifyQuerySet', lastSeq: lastSeq, modifications: mods });
-      flushMods();
     };
-    ws.onmessage = function(ev) {
+    sock.onmessage = function(ev) {
+      if (ws !== sock) return;
       resetIdle();
       var msg; try { msg = JSON.parse(ev.data); } catch { return; }
       emitFrame('in', msg);
@@ -312,11 +382,18 @@ function recall_client_js()::String
         window.dispatchEvent(new CustomEvent('recall:reauth_required', { detail: msg }));
       }
     };
-    ws.onclose = function(e) {
+    sock.onclose = function(e) {
+      if (ws !== sock) return;
+      ws = null;
+      // Reject all in-flight WS mutations so callers never hang forever
+      pendingMuts.forEach(function(p) { try { p.reject(new Error('connection_closed: WebSocket closed (' + e.code + ')')); } catch {} });
+      pendingMuts.clear();
       emitStatus('disconnected');
       if (e.code === 4409) window.dispatchEvent(new CustomEvent('recall:reload_required'));
       if (e.code !== 1000 && e.code !== 4001 && e.code !== 4409 && e.code !== 4410 && subs.size > 0 && document.visibilityState !== 'hidden') {
-        setTimeout(ensureWs, 1000);
+        var wait = reconnectDelay;
+        reconnectDelay = Math.min(30000, reconnectDelay * 2);
+        reconnectTimer = setTimeout(ensureWs, wait);
       }
     };
   }
@@ -331,6 +408,7 @@ function recall_client_js()::String
       unsub: function() {
         subs.delete(qid);
         colBuf.delete(qid);
+        colSchemas.delete(qid);
         if (ws && ws.readyState === 1) queueMod({ type: 'Remove', queryId: qid });
       }
     };
@@ -359,8 +437,15 @@ function recall_client_js()::String
     subscribe: subscribe,
     mutate: mutate,
     setColumns: function(qid, cols) { colSchemas.set(String(qid), Array.isArray(cols) ? cols : []); },
-    onFrame: function(cb) { frameListeners.push(cb); },
-    onStatus: function(cb) { statusListeners.push(cb); },
+    onFrame: function(cb) {
+      frameListeners.push(cb);
+      return function() { var i = frameListeners.indexOf(cb); if (i >= 0) frameListeners.splice(i, 1); };
+    },
+    onStatus: function(cb) {
+      statusListeners.push(cb);
+      try { cb(lastState, lastSeq); } catch {}
+      return function() { var i = statusListeners.indexOf(cb); if (i >= 0) statusListeners.splice(i, 1); };
+    },
     recallBase: recallBase,
     _buf: colBuf
   };
@@ -369,6 +454,8 @@ function recall_client_js()::String
     var curRows = [];
     var curCols = null;
     var argBuf = [];
+    var mutHooks = new Map();
+    _io._rcMutHooks = mutHooks;
     function colVal(col, row) {
       var r = curRows[row];
       if (!r) return undefined;
@@ -390,7 +477,20 @@ function recall_client_js()::String
         arg_f64: function(n) { argBuf.push(Number(n)); },
         arg_bool: function(n) { argBuf.push(!!n); },
         arg_null: function() { argBuf.push(null); },
-        mut_invoke: function(udfPath) { mutate(String(udfPath), argBuf.slice(), {}); argBuf = []; }
+        mut_invoke: function(udfPath) {
+          var u = String(udfPath);
+          var args = argBuf.slice();
+          argBuf = [];
+          var hook = mutHooks.get(u);
+          if (hook) { try { hook(true, ''); } catch {} }
+          mutate(u, args, {}).then(function() {
+            var h = mutHooks.get(u);
+            if (h) { try { h(false, ''); } catch {} }
+          }, function(err) {
+            var h = mutHooks.get(u);
+            if (h) { try { h(false, (err && err.message) ? err.message : String(err)); } catch {} }
+          });
+        }
       }
     };
   };
@@ -398,21 +498,37 @@ function recall_client_js()::String
 """
 end
 
+function _header_val(req, name::AbstractString)::String
+    lname = lowercase(String(name))
+    for (k, v) in req.headers
+        lowercase(String(k)) == lname && return String(v)
+    end
+    return ""
+end
+
+function _is_same_origin(req)::Bool
+    origin = _header_val(req, "origin")
+    isempty(origin) && return true
+    host = lowercase(_header_val(req, "host"))
+    isempty(host) && return false
+    m = match(r"^https?://([^/]+)$"i, strip(origin))
+    m === nothing && return false
+    return lowercase(m.captures[1]) == host
+end
+
 """
-    Recall.mount!(app::Therapy.App, recall_app::Recall.RecallApp; auth_resolver = req -> nothing, dev_mode = true)
+    Recall.mount!(app::Therapy.App, recall_app::Recall.RecallApp; auth_resolver = req -> nothing, dev_mode = false)
 
 Mount Recall into a `Therapy.App`:
-1. Registers the `"recall"` `Therapy.HostExtension` (Columnar Pull-Cursor bridge)
-2. Injects `recall-client.js` into `app.head_extra` (works in `dev`, `serve`, AND static `build`!)
-3. Adds Recall HTTP middleware (`/_recall/rpc`, and in `dev_mode`: `/_recall/status`, `/_recall/schema`, `/_recall/plan`)
-4. Registers `Therapy.websocket("/_recall/ws", ...; middleware = [ws_auth_mw])` so WebSocket
-   upgrades enforce auth even though `handle_ws_upgrade` runs before `app.middleware`.
+1. Registers the `"recall"` `Therapy.HostExtension` (Columnar Pull-Cursor bridge + single `recall_client_js()` runtime injection)
+2. Adds Recall HTTP middleware (`/_recall/rpc` with CSRF Origin + JSON Content-Type guard, and in `dev_mode`: `/_recall/status`, `/_recall/schema`, `/_recall/plan`)
+3. Registers `Therapy.websocket("/_recall/ws", ...)` with per-request `Sec-WebSocket-Key` auth resolution and CSWSH Origin enforcement.
 """
 function Recall.mount!(
     app::Therapy.App,
     recall_app::Recall.RecallApp;
     auth_resolver::Function = (_req) -> nothing,
-    dev_mode::Bool = true,
+    dev_mode::Bool = false,
     base_path::AbstractString = "/_recall",
 )
     bp = rstrip(String(base_path), '/')
@@ -424,21 +540,23 @@ function Recall.mount!(
         hydrate_js = _recall_hydrate_js,
     ))
 
-    script_tag = "<script>$(recall_client_js())</script>"
-    if !occursin("window.__recall", app.head_extra)
-        app.head_extra = isempty(app.head_extra) ? script_tag : (app.head_extra * "\n" * script_tag)
-    end
-
     # HTTP middleware for $(bp)/*
     recall_mw = function (handler)
         return function (req)
             target = String(req.target)
             path = split(target, "?")[1]
             if path == "$(bp)/rpc" && uppercase(String(req.method)) == "POST"
+                ct = lowercase(_header_val(req, "content-type"))
+                if !occursin("application/json", ct)
+                    return Therapy.json_response(Dict("ok" => false, "errorCode" => "invalid_content_type", "errorMessage" => "Content-Type must be application/json"); status = 415)
+                end
+                if !_is_same_origin(req)
+                    return Therapy.json_response(Dict("ok" => false, "errorCode" => "forbidden_origin", "errorMessage" => "Cross-origin RPC rejected"); status = 403)
+                end
                 auth = auth_resolver(req)
                 body = Therapy.json_body(req)
                 body === nothing && return Therapy.json_response(Dict("ok" => false, "errorCode" => "empty_body"); status = 400)
-                st, payload = Recall.handle_rpc_request(recall_app, body; auth = auth)
+                st, payload = Recall.handle_rpc_request(recall_app, body; auth = auth, dev_mode = dev_mode)
                 return Therapy.json_response(payload; status = st, headers = ["Cache-Control" => "private, no-store"])
             elseif dev_mode && path == "$(bp)/status" && uppercase(String(req.method)) == "GET"
                 return Therapy.json_response(Recall.status_payload(recall_app); headers = ["Cache-Control" => "no-store"])
@@ -463,17 +581,45 @@ function Recall.mount!(
     end
     pushfirst!(app.middleware, recall_mw)
 
-    # WebSocket upgrade route with explicit auth context capture
-    ws_auth_slot = Ref{Any}(nothing)
+    # Per-request WebSocket auth keyed by Sec-WebSocket-Key (zero shared-slot race)
+    # + CSWSH Origin enforcement before upgrade.
+    ws_auth_lock = ReentrantLock()
+    ws_auth_by_key = Dict{String, Any}()
     ws_auth_mw = function (next)
         return function (req)
-            ws_auth_slot[] = auth_resolver(req)
-            return next(req)
+            if !_is_same_origin(req)
+                return Therapy.HTTP.Response(403, ["Content-Type" => "text/plain"], "Forbidden WebSocket origin")
+            end
+            ws_key = _header_val(req, "sec-websocket-key")
+            auth_val = auth_resolver(req)
+            if !isempty(ws_key)
+                lock(ws_auth_lock) do
+                    ws_auth_by_key[ws_key] = auth_val
+                end
+            end
+            try
+                return next(req)
+            finally
+                if !isempty(ws_key)
+                    lock(ws_auth_lock) do
+                        delete!(ws_auth_by_key, ws_key)
+                    end
+                end
+            end
         end
     end
     Therapy.websocket("$(bp)/ws"; middleware = Function[ws_auth_mw]) do ws
-        ws_auth = ws_auth_slot[]
-        ws_auth_slot[] = nothing
+        ws_auth = nothing
+        if hasproperty(ws, :request) && ws.request !== nothing
+            ws_key = _header_val(ws.request, "sec-websocket-key")
+            if !isempty(ws_key)
+                ws_auth = lock(ws_auth_lock) do
+                    pop!(ws_auth_by_key, ws_key, nothing)
+                end
+            else
+                ws_auth = auth_resolver(ws.request)
+            end
+        end
         cid = string(UUIDs.uuid4())
         Recall.register_client!(recall_app.broker, cid, frame -> begin
             try Therapy.HTTP.WebSockets.send(ws, frame) catch end
@@ -481,10 +627,25 @@ function Recall.mount!(
         end)
         try
             for raw in ws
-                msg = JSON.parse(String(raw))
-                resp = Recall.handle_sync_message!(recall_app.broker, cid, msg; auth = ws_auth)
+                s = String(raw)
+                if ncodeunits(s) > 65536
+                    Therapy.HTTP.WebSockets.send(ws, JSON.json(Dict("type" => "Error", "errorCode" => "frame_too_large", "errorMessage" => "WebSocket frame exceeds 64 KiB limit")))
+                    continue
+                end
+                msg = try
+                    JSON.parse(s)
+                catch
+                    Therapy.HTTP.WebSockets.send(ws, JSON.json(Dict("type" => "Error", "errorCode" => "invalid_json", "errorMessage" => "Malformed JSON frame")))
+                    continue
+                end
+                if !(msg isa AbstractDict)
+                    Therapy.HTTP.WebSockets.send(ws, JSON.json(Dict("type" => "Error", "errorCode" => "invalid_frame", "errorMessage" => "Frame must be a JSON object")))
+                    continue
+                end
+                resp = Recall.handle_sync_message!(recall_app.broker, cid, msg; auth = ws_auth, dev_mode = dev_mode)
                 Therapy.HTTP.WebSockets.send(ws, JSON.json(resp))
             end
+        catch
         finally
             Recall.unregister_client!(recall_app.broker, cid)
         end
@@ -524,7 +685,13 @@ safe under Therapy's `_KFH_CAP_*` closure rebinding plus reactive `pending` & `e
 function Recall.use_mutation(fn::Function)
     pending, _set_pending = Therapy.create_signal(false)
     err, _set_err = Therapy.create_signal("")
-    return (MutationHandle{typeof(fn)}(String(nameof(fn))), pending, err)
+    udf = String(nameof(fn))
+    _MUTATION_BINDINGS[pending.signal.id] = _MutationBinding(
+        pending.signal.id,
+        err.signal.id,
+        udf,
+    )
+    return (MutationHandle{typeof(fn)}(udf), pending, err)
 end
 
 end # module RecallTherapyExt

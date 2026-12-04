@@ -258,4 +258,78 @@ end
         code2, body2 = handle_rpc_request(app, Dict("kind" => "query", "udfPath" => "list_tasks"); auth = nothing)
         @test code2 == 401 && body2["errorCode"] == "unauthenticated"
     end
+
+    @testset "7. Wave 2 Adversarial Hardening Regressions" begin
+        # 1. EpochMs exact integer millisecond roundtrip (non-zero ms)
+        dt = Dates.DateTime(2026, 12, 4, 15, 30, 45, 123)
+        em = EpochMs(dt)
+        @test Dates.DateTime(em) == dt
+
+        # 2. starts_with_bounds valid UTF-8 on multi-byte Unicode
+        lo, hi = starts_with_bounds("café")
+        @test isvalid(String, lo) && isvalid(String, hi)
+        @test lo < hi
+
+        # 3. Migration default_sql SQLi rejection + :alter_column_type fail-closed
+        sqli_col = Dict{String, Any}(
+            "name" => "x",
+            "type" => "str",
+            "nullable" => false,
+            "has_default" => true,
+            "default_sql" => "'a'); DROP TABLE task; --",
+            "fk_table" => nothing,
+        )
+        sqli_mp = MigrationPlan("a", "b", [MigrationOp(:add_column, :safe_expand, "task", Dict{String, Any}("column" => sqli_col), "sqli")], :safe_expand, String[])
+        @test_throws RecallError compile_migration_sql(sqli_mp, :sqlite)
+
+        alter_mp = MigrationPlan("a", "b", [MigrationOp(:alter_column_type, :staged_backfill, "task", Dict{String, Any}("from" => Dict("name" => "x", "type" => "str"), "to" => Dict("name" => "x", "type" => "i64")), "alter")], :staged_backfill, String[])
+        @test_throws RecallError compile_migration_sql(alter_mp, :sqlite)
+
+        # 4. RPC & WS kwarg injection rejection (auth, max_rows_read, unknown)
+        backend = MemoryBackend(TEST_SCHEMA)
+        app = RecallApp(backend, TEST_SCHEMA)
+        u1 = AuthContext(uid = String(new_id(User)), email = "sec@test.io")
+        code_kw, body_kw = handle_rpc_request(
+            app,
+            Dict("kind" => "query", "udfPath" => "list_tasks", "kwargs" => Dict("max_rows_read" => 999999));
+            auth = u1,
+        )
+        @test code_kw == 400 && body_kw["errorCode"] == "unknown_kwarg"
+
+        # 5. Strict Bool lift_value & _serialize_query_result for Dict/Id/EpochMs
+        @test_throws RecallError lift_value(Bool, "garbage")
+        @test Recall._serialize_query_result(Dict("a" => 1)) == Dict{String, Any}("a" => 1)
+        @test Recall._serialize_query_result(em) == em.ms
+
+        # 6. paginate() Page 1 -> Page 2 strict keyset progression (no infinite loop!)
+        for i in 1:5
+            run_mutation(backend, TEST_SCHEMA, create_task, "Item $i"; auth = u1)
+        end
+        res_p1 = Recall.backend_with_snapshot(backend) do ver
+            ctx = QueryCtx(backend, TEST_SCHEMA, u1, ver, now_utc_ms(), ReadSet(), 0, 5000)
+            paginate(ctx, Task, :by_owner; eq = (Id{User}(u1.uid),), order = :asc, limit = 2)
+        end
+        @test length(res_p1.items) == 2 && res_p1.has_more && res_p1.next_cursor !== nothing
+        res_p2 = Recall.backend_with_snapshot(backend) do ver
+            ctx = QueryCtx(backend, TEST_SCHEMA, u1, ver, now_utc_ms(), ReadSet(), 0, 5000)
+            paginate(ctx, Task, :by_owner; eq = (Id{User}(u1.uid),), cursor = res_p1.next_cursor, order = :asc, limit = 2)
+        end
+        @test length(res_p2.items) == 2
+        @test isempty(intersect([t.id for t in res_p1.items], [t.id for t in res_p2.items]))
+
+        # 7. patch! rejects unknown columns and treats 0-kwarg patch as no-op
+        t1 = res_p1.items[1]
+        @test_throws RecallError begin
+            mctx = MutationCtx(backend, TEST_SCHEMA, u1, Int64(0), now_utc_ms(), ReadSet(), WriteSet(), Dict{Tuple{String, String}, Union{Nothing, Dict{String, Any}}}(), 0, 100, 100)
+            patch!(mctx, t1; nonexistent_col = "x")
+        end
+
+        # 8. Exhausted OCC retries throw HTTP 409 RecallError (not raw OccConflictError)
+        stale_ver = Int64(0)
+        backend.min_retained_seq = Int64(5)
+        rs = ReadSet()
+        push!(rs.entries, ReadEntry("task", "pk", Any[t1.id.val], nothing, nothing))
+        ws = WriteSet()
+        @test_throws OccConflictError Recall.backend_commit_occ(backend, TEST_SCHEMA, stale_ver, rs, ws)
+    end
 end

@@ -38,7 +38,7 @@ end
     return patch!(ctx, task; done = !task.done)
 end
 
-@mutation auth = :public function delete_task(ctx::MutationCtx, id::Id{Task})::Bool
+@mutation auth = :public function delete_task(ctx::MutationCtx, id::Id{Task})::Nothing
     return delete!(ctx, Task, id)
 end
 

@@ -177,10 +177,11 @@ function run_query(
     if fdef.auth === :required && auth === nothing
         throw(RecallError(:unauthenticated, "Query `$(fdef.name)` requires authentication"; status = 401))
     end
-    ver = backend_version(backend)
-    ctx = QueryCtx(backend, schema, auth, ver, now_utc_ms(), ReadSet(), 0, max_rows_read)
-    res = fdef.fn(ctx, args...; kwargs...)
-    return (result = res, snapshot_ver = ver, read_set = ctx.read_set, rows_read = ctx.rows_read)
+    return backend_with_snapshot(backend) do ver
+        ctx = QueryCtx(backend, schema, auth, ver, now_utc_ms(), ReadSet(), 0, max_rows_read)
+        res = fdef.fn(ctx, args...; kwargs...)
+        return (result = res, snapshot_ver = ver, read_set = ctx.read_set, rows_read = ctx.rows_read)
+    end
 end
 
 function run_query(
@@ -224,27 +225,29 @@ function run_mutation(
         throw(RecallError(:unauthenticated, "Mutation `$(fdef.name)` requires authentication"; status = 401))
     end
     for attempt in 1:max_retries
-        ver = backend_version(backend)
-        ctx = MutationCtx(
-            backend,
-            schema,
-            auth,
-            ver,
-            now_utc_ms(),
-            ReadSet(),
-            WriteSet(),
-            Dict{Tuple{String, String}, Union{Nothing, Dict{String, Any}}}(),
-            0,
-            max_rows_read,
-            max_writes,
-        )
-        res = fdef.fn(ctx, args...; kwargs...)
+        ver, ctx, res = backend_with_snapshot(backend) do snap_ver
+            mctx = MutationCtx(
+                backend,
+                schema,
+                auth,
+                snap_ver,
+                now_utc_ms(),
+                ReadSet(),
+                WriteSet(),
+                Dict{Tuple{String, String}, Union{Nothing, Dict{String, Any}}}(),
+                0,
+                max_rows_read,
+                max_writes,
+            )
+            r = fdef.fn(mctx, args...; kwargs...)
+            return (snap_ver, mctx, r)
+        end
         try
             commit_ver, changes = backend_commit_occ(backend, schema, ver, ctx.read_set, ctx.write_set)
             return (result = res, commit_ver = commit_ver, changes = changes, attempts = attempt)
         catch e
-            if e isa OccConflictError && attempt < max_retries
-                continue
+            if e isa OccConflictError
+                attempt < max_retries ? continue : break
             end
             rethrow(e)
         end

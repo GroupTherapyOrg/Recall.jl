@@ -7,6 +7,7 @@
 mutable struct MemoryBackend <: AbstractRecallBackend
     lock::ReentrantLock
     version::Int64
+    min_retained_seq::Int64
     tables::Dict{String, Dict{String, Dict{String, Any}}}
     changelog::Vector{ChangeRecord}
 end
@@ -16,11 +17,17 @@ function MemoryBackend(schema::Schema)
     for td in schema.tables
         tbls[td.name] = Dict{String, Dict{String, Any}}()
     end
-    return MemoryBackend(ReentrantLock(), Int64(0), tbls, ChangeRecord[])
+    return MemoryBackend(ReentrantLock(), Int64(0), Int64(0), tbls, ChangeRecord[])
 end
 
 backend_version(b::MemoryBackend)::Int64 = lock(b.lock) do
     return b.version
+end
+
+function backend_with_snapshot(f::Function, b::MemoryBackend)
+    return lock(b.lock) do
+        return f(b.version)
+    end
 end
 
 function backend_get(b::MemoryBackend, td::TableDef, id::String)::Union{Nothing, Dict{String, Any}}
@@ -45,8 +52,20 @@ end
 
 function _row_matches_read_entry(row::Dict{String, Any}, td::TableDef, entry::ReadEntry)::Bool
     if entry.index == "pk"
-        isempty(entry.eq_values) && return true
-        return Base.get(row, "id", nothing) == entry.eq_values[1]
+        idv = Base.get(row, "id", nothing)
+        if !isempty(entry.eq_values)
+            return idv == entry.eq_values[1]
+        end
+        if entry.range_lo !== nothing || entry.range_hi !== nothing
+            idv === nothing && return false
+            if entry.range_lo !== nothing && _compare_sql_val(idv, entry.range_lo) < 0
+                return false
+            end
+            if entry.range_hi !== nothing && _compare_sql_val(idv, entry.range_hi) >= 0
+                return false
+            end
+        end
+        return true
     end
     ix = _find_index(td, Symbol(entry.index))
     ix === nothing && return true
@@ -58,6 +77,7 @@ function _row_matches_read_entry(row::Dict{String, Any}, td::TableDef, entry::Re
         rcol_idx = length(entry.eq_values) + 1
         if rcol_idx <= length(ix.columns)
             v = Base.get(row, String(ix.columns[rcol_idx]), nothing)
+            v === nothing && return false # SQL range comparisons with NULL are always false
             if entry.range_lo !== nothing && _compare_sql_val(v, entry.range_lo) < 0
                 return false
             end
@@ -150,6 +170,10 @@ function backend_commit_occ(
     return lock(b.lock) do
         # 1. Convex OCC read-set validation against changelog since snapshot_ver
         if b.version > snapshot_ver && !isempty(read_set.entries)
+            # Fail closed if changelog entries after snapshot_ver were evicted
+            if snapshot_ver < b.min_retained_seq
+                throw(OccConflictError(snapshot_ver, b.version))
+            end
             for ch in b.changelog
                 ch.seq > snapshot_ver || continue
                 if change_overlaps_read_set(ch, schema, read_set)
@@ -201,9 +225,14 @@ function backend_commit_occ(
         b.tables = staged
         b.version = next_ver
         append!(b.changelog, changes)
-        # Bound changelog history in memory (retain last 2048 change records)
+        # Bound changelog history in memory (retain last 2048 change records + watermark)
         if length(b.changelog) > 2048
-            deleteat!(b.changelog, 1:(length(b.changelog) - 2048))
+            drop_n = length(b.changelog) - 2048
+            evicted_max = b.changelog[drop_n].seq
+            if evicted_max > b.min_retained_seq
+                b.min_retained_seq = evicted_max
+            end
+            deleteat!(b.changelog, 1:drop_n)
         end
         return (next_ver, changes)
     end

@@ -72,6 +72,25 @@ function Recall.sqlite_backend(path::AbstractString, schema::Recall.Schema)::SQL
     return SQLiteBackend(db, ReentrantLock())
 end
 
+function Recall.backend_with_snapshot(f::Function, b::SQLiteBackend)
+    return lock(b.lock) do
+        ver = parse(Int64, String(_query_one_val(b.db, "SELECT val FROM _recall_meta WHERE key = 'commit_ver'", :val, "0")))
+        return f(ver)
+    end
+end
+
+function _map_sqlite_error(e)
+    msg = sprint(showerror, e)
+    if occursin("UNIQUE constraint failed", msg) || occursin("PRIMARY KEY constraint failed", msg)
+        throw(Recall.RecallError(:unique_violation, msg; status = 409))
+    elseif occursin("FOREIGN KEY constraint failed", msg)
+        throw(Recall.RecallError(:foreign_key_violation, msg; status = 409))
+    elseif occursin("NOT NULL constraint failed", msg) || occursin("CHECK constraint failed", msg)
+        throw(Recall.RecallError(:constraint_violation, msg; status = 400))
+    end
+    rethrow(e)
+end
+
 function Recall.backend_version(b::SQLiteBackend)::Int64
     return lock(b.lock) do
         v = _query_one_val(b.db, "SELECT val FROM _recall_meta WHERE key = 'commit_ver'", :val, "0")
@@ -116,7 +135,7 @@ function Recall.backend_query(
         if v === nothing
             push!(where_clauses, "\"$cname\" IS NULL")
         else
-            push!(where_clauses, "\"$cname\" IS NOT DISTINCT FROM ?")
+            push!(where_clauses, "\"$cname\" = ?")
             push!(params, v)
         end
     end
@@ -193,9 +212,19 @@ function Recall.backend_commit_occ(
                     cols = [String(c.name) for c in td.columns]
                     placeholders = join(fill("?", length(cols)), ", ")
                     col_list = join(["\"$c\"" for c in cols], ", ")
-                    verb = op.kind === :insert ? "INSERT" : "INSERT OR REPLACE"
                     vals = Tuple(Base.get(op.data, c, nothing) === nothing ? missing : op.data[c] for c in cols)
-                    _exec_close!(b.db, "$verb INTO \"$(td.name)\" ($col_list) VALUES ($placeholders)", vals)
+                    sql_ins = if op.kind === :insert
+                        "INSERT INTO \"$(td.name)\" ($col_list) VALUES ($placeholders)"
+                    else
+                        non_id = [c for c in cols if c != "id"]
+                        if isempty(non_id)
+                            "INSERT INTO \"$(td.name)\" ($col_list) VALUES ($placeholders) ON CONFLICT(\"id\") DO NOTHING"
+                        else
+                            up_sets = join(["\"$c\" = excluded.\"$c\"" for c in non_id], ", ")
+                            "INSERT INTO \"$(td.name)\" ($col_list) VALUES ($placeholders) ON CONFLICT(\"id\") DO UPDATE SET $up_sets"
+                        end
+                    end
+                    _exec_close!(b.db, sql_ins, vals)
                     post = copy(op.data)
                     push!(changes, Recall.ChangeRecord(next_ver, td.name, op.id, pre, post))
                 elseif op.kind === :patch
@@ -230,7 +259,9 @@ function Recall.backend_commit_occ(
             return (next_ver, changes)
         catch e
             try _exec_close!(b.db, "ROLLBACK;") catch end
-            rethrow(e)
+            e isa Recall.RecallError && rethrow(e)
+            e isa Recall.OccConflictError && rethrow(e)
+            _map_sqlite_error(e)
         end
     end
 end

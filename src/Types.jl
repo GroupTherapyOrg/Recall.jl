@@ -102,8 +102,8 @@ struct EpochMs
     ms::Int64
 end
 
-EpochMs(dt::Dates.DateTime) = EpochMs(Int64(Dates.datetime2unix(dt) * 1000))
-Dates.DateTime(e::EpochMs) = Dates.unix2datetime(e.ms / 1000.0)
+EpochMs(dt::Dates.DateTime) = EpochMs(Int64(Dates.value(dt) - Dates.UNIXEPOCH))
+Dates.DateTime(e::EpochMs) = Dates.DateTime(Dates.UTM(e.ms + Dates.UNIXEPOCH))
 now_utc_ms()::EpochMs = EpochMs(Int64(floor(time() * 1000.0)))
 
 Base.:(==)(a::EpochMs, b::EpochMs) = a.ms == b.ms
@@ -207,13 +207,14 @@ case-sensitivity drift between SQLite and PostgreSQL.
 function starts_with_bounds(prefix::AbstractString)::Tuple{String, Union{String, Nothing}}
     p = String(prefix)
     isempty(p) && return ("", nothing)
-    bytes = Vector{UInt8}(codeunits(p))
-    # Increment rightmost byte < 0xff to form strict exclusive UTF-8 upper bound
-    for i in length(bytes):-1:1
-        if bytes[i] < 0xff
-            hi = copy(bytes[1:i])
-            hi[i] += UInt8(1)
-            return (p, String(hi))
+    chars = collect(p)
+    # Increment rightmost Unicode scalar value < U+10FFFF (skipping UTF-16 surrogate gap U+D800..U+DFFF)
+    for i in length(chars):-1:1
+        cp = UInt32(chars[i])
+        if cp < UInt32(0x0010ffff)
+            next_cp = cp == UInt32(0x0000d7ff) ? UInt32(0x0000e000) : cp + UInt32(1)
+            hi = String(vcat(chars[1:(i - 1)], [Char(next_cp)]))
+            return (p, hi)
         end
     end
     return (p, nothing)

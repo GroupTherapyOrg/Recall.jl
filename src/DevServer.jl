@@ -44,17 +44,26 @@ function handle_rpc_request(
     app::RecallApp,
     payload::AbstractDict;
     auth::Union{Nothing, AuthContext} = nothing,
+    dev_mode::Bool = false,
 )::Tuple{Int, Dict{String, Any}}
-    kind = Symbol(String(Base.get(payload, "kind", "query")))
-    fname = Symbol(String(Base.get(payload, "udfPath", "")))
+    kind_str = String(Base.get(payload, "kind", "query"))
+    kind = if kind_str == "query"
+        :query
+    elseif kind_str == "mutation"
+        :mutation
+    elseif kind_str == "action"
+        :action
+    else
+        return (400, Dict{String, Any}("ok" => false, "errorCode" => "invalid_kind", "errorMessage" => "Unknown kind: $kind_str"))
+    end
+    raw_fname = String(Base.get(payload, "udfPath", ""))
     raw_args = Base.get(payload, "args", Any[])
     raw_kwargs = Base.get(payload, "kwargs", Dict{String, Any}())
-    kw = Dict{Symbol, Any}(Symbol(k) => v for (k, v) in raw_kwargs)
 
     try
-        fdef = get_function_def(app.registry, kind, fname)
+        fdef = _lookup_function_by_name(app.registry, kind, raw_fname)
         coerced_args = _coerce_call_args(fdef.arg_types, raw_args)
-        coerced_kw = _coerce_call_kwargs(fdef.kwarg_names, fdef.kwarg_types, kw)
+        coerced_kw = _extract_whitelisted_kwargs(fdef, raw_kwargs)
         if kind === :query
             qr = run_query(app.backend, app.schema, fdef, coerced_args...; auth = auth, coerced_kw...)
             return (200, Dict{String, Any}(
@@ -64,26 +73,28 @@ function handle_rpc_request(
             ))
         elseif kind === :mutation
             mr = run_mutation(app.backend, app.schema, fdef, coerced_args...; auth = auth, coerced_kw...)
-            broadcast_changes!(app.broker, mr.changes, mr.commit_ver)
+            try
+                broadcast_changes!(app.broker, mr.changes, mr.commit_ver)
+            catch
+            end
             return (200, Dict{String, Any}(
                 "ok" => true,
                 "ts" => mr.commit_ver,
                 "result" => _serialize_query_result(mr.result),
             ))
-        elseif kind === :action
+        else
             res = run_action(app.backend, app.schema, fdef, coerced_args...; registry = app.registry, auth = auth, coerced_kw...)
             return (200, Dict{String, Any}(
                 "ok" => true,
                 "result" => _serialize_query_result(res),
             ))
-        else
-            return (400, Dict{String, Any}("ok" => false, "errorCode" => "invalid_kind", "errorMessage" => "Unknown kind: $kind"))
         end
     catch e
         if e isa RecallError
             return (e.status, Dict{String, Any}("ok" => false, "errorCode" => String(e.code), "errorMessage" => e.message))
         end
-        app.last_error = Dict{String, Any}("message" => sprint(showerror, e), "function" => String(fname))
-        return (500, Dict{String, Any}("ok" => false, "errorCode" => "internal_error", "errorMessage" => sprint(showerror, e)))
+        app.last_error = Dict{String, Any}("message" => sprint(showerror, e), "function" => raw_fname)
+        err_msg = dev_mode ? sprint(showerror, e) : "Internal server error"
+        return (500, Dict{String, Any}("ok" => false, "errorCode" => "internal_error", "errorMessage" => err_msg))
     end
 end

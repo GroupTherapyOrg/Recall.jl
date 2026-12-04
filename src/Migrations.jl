@@ -26,11 +26,63 @@ Diff `schema` against `prev_snapshot` (`Dict` from `NNNN_snapshot.json`, or `not
 for initial baseline) and classify every operation as `:safe_expand`, `:staged_backfill`,
 or `:destructive`.
 """
+function _toposort_tables(table_names::Vector{String}, tables_map::Dict{String, Any})::Vector{String}
+    name_set = Set{String}(table_names)
+    deps = Dict{String, Set{String}}()
+    for tname in table_names
+        d = Set{String}()
+        t = tables_map[tname]
+        for col in Base.get(t, "columns", Any[])
+            fk = Base.get(col, "fk_table", nothing)
+            if fk isa AbstractString && fk != tname && (String(fk) in name_set)
+                push!(d, String(fk))
+            end
+        end
+        deps[tname] = d
+    end
+    ordered = String[]
+    remaining = Set{String}(table_names)
+    while !isempty(remaining)
+        ready = sort!([t for t in remaining if all(dep -> !(dep in remaining), deps[t])])
+        if isempty(ready)
+            # Break FK cycle deterministically by alphabetical order
+            ready = String[minimum(remaining)]
+        end
+        for t in ready
+            push!(ordered, t)
+            delete!(remaining, t)
+        end
+    end
+    return ordered
+end
+
+function _validate_default_sql(def::AbstractString, type_tag::AbstractString)::String
+    s = strip(String(def))
+    isempty(s) && throw(RecallError(:invalid_default_sql, "Empty default_sql for column type `$type_tag`"))
+    if uppercase(s) == "NULL"
+        return "NULL"
+    end
+    if type_tag == "bool"
+        s in ("0", "1", "TRUE", "FALSE", "true", "false") && return (s in ("1", "TRUE", "true") ? "1" : "0")
+        throw(RecallError(:invalid_default_sql, "Invalid boolean default_sql: `$s`"))
+    elseif type_tag in ("i32", "i64", "epoch_ms", "enum")
+        occursin(r"^-?[0-9]{1,19}$", s) && return s
+        throw(RecallError(:invalid_default_sql, "Invalid integer default_sql: `$s`"))
+    elseif type_tag == "f64"
+        occursin(r"^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$", s) && return s
+        throw(RecallError(:invalid_default_sql, "Invalid float default_sql: `$s`"))
+    elseif type_tag in ("str", "id", "json")
+        occursin(r"^'(?:''|[^'])*'$", s) && return s
+        throw(RecallError(:invalid_default_sql, "Invalid string literal default_sql: `$s`"))
+    end
+    throw(RecallError(:invalid_default_sql, "Unsupported default_sql for column type `$type_tag`"))
+end
+
 function plan(schema::Schema; prev_snapshot::Union{Nothing, AbstractDict} = nothing)::MigrationPlan
     curr = schema_to_dict(schema)
-    to_sha = bytes2hex(SHA.sha256(JSON.json(curr)))
+    to_sha = bytes2hex(SHA.sha256(_canonical_json(curr)))
     prev = prev_snapshot === nothing ? Dict{String, Any}("version" => 1, "tables" => Any[]) : prev_snapshot
-    from_sha = bytes2hex(SHA.sha256(JSON.json(prev)))
+    from_sha = bytes2hex(SHA.sha256(_canonical_json(prev)))
 
     prev_tables = Dict{String, Any}(t["name"] => t for t in Base.get(prev, "tables", Any[]))
     curr_tables = Dict{String, Any}(t["name"] => t for t in Base.get(curr, "tables", Any[]))
@@ -38,16 +90,20 @@ function plan(schema::Schema; prev_snapshot::Union{Nothing, AbstractDict} = noth
     ops = MigrationOp[]
     warnings = String[]
 
-    # 1. Created tables & altered tables
-    for tname in sort(collect(keys(curr_tables)))
+    # 1. Created tables (topologically sorted so FK parents exist before children)
+    new_table_names = [t for t in keys(curr_tables) if !haskey(prev_tables, t)]
+    for tname in _toposort_tables(new_table_names, curr_tables)
         ct = curr_tables[tname]
-        if !haskey(prev_tables, tname)
-            push!(ops, MigrationOp(:create_table, :safe_expand, tname, Dict{String, Any}("table" => ct), "Create table `$tname`"))
-            for ix in ct["indexes"]
-                push!(ops, MigrationOp(:create_index, :safe_expand, tname, Dict{String, Any}("index" => ix), "Create index `$(ix["name"])` on `$tname`"))
-            end
-            continue
+        push!(ops, MigrationOp(:create_table, :safe_expand, tname, Dict{String, Any}("table" => ct), "Create table `$tname`"))
+        for ix in ct["indexes"]
+            push!(ops, MigrationOp(:create_index, :safe_expand, tname, Dict{String, Any}("index" => ix), "Create index `$(ix["name"])` on `$tname`"))
         end
+    end
+
+    # 2. Altered existing tables
+    for tname in sort(collect(keys(curr_tables)))
+        haskey(prev_tables, tname) || continue
+        ct = curr_tables[tname]
         pt = prev_tables[tname]
         pcols = Dict{String, Any}(c["name"] => c for c in pt["columns"])
         ccols = Dict{String, Any}(c["name"] => c for c in ct["columns"])
@@ -160,8 +216,10 @@ function _col_ddl(col::AbstractDict, dialect::Symbol)::String
         push!(parts, "CHECK (\"$cname\" IN (0, 1))")
     end
     if Base.get(col, "default_sql", nothing) !== nothing
-        def = col["default_sql"]
-        if col["type"] == "bool" && dialect === :postgres
+        raw_def = col["default_sql"]
+        raw_def isa AbstractString || throw(RecallError(:invalid_default_sql, "default_sql must be a String"))
+        def = _validate_default_sql(raw_def, String(col["type"]))
+        if col["type"] == "bool" && dialect === :postgres && def != "NULL"
             def = def == "1" ? "TRUE" : "FALSE"
         end
         push!(parts, "DEFAULT $def")
@@ -217,6 +275,14 @@ function compile_migration_sql(mp::MigrationPlan, dialect::Symbol; allow_destruc
         elseif op.kind === :drop_index
             ixn = _validate_ident(op.payload["index"], "index")
             push!(stmts, "DROP INDEX IF EXISTS \"idx_$(tname)_$(ixn)\";")
+        elseif op.kind === :alter_column_type
+            from_col = Base.get(op.payload, "from", Dict{String, Any}())
+            to_col = Base.get(op.payload, "to", Dict{String, Any}())
+            cname = Base.get(to_col, "name", Base.get(from_col, "name", "unknown"))
+            throw(RecallError(
+                :unsupported_migration_op,
+                "Column type change on `$tname.$cname` ($(Base.get(from_col, "type", "?")) -> $(Base.get(to_col, "type", "?"))) requires an explicit Expand -> Backfill -> Contract migration",
+            ))
         elseif op.kind === :drop_column
             cname = _validate_ident(op.payload["column"], "column")
             push!(stmts, "ALTER TABLE \"$tname\" DROP COLUMN \"$cname\";")

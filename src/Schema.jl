@@ -240,6 +240,7 @@ macro table(ex)
             Recall.IndexDef[$(idx_specs...)],
         )
         Recall.table_def(::Type{$(esc(tname_sym))}) = $(esc(Symbol("_RECALL_TABLE_DEF_", tname_sym)))
+        Recall._is_recall_table(::Type{$(esc(tname_sym))}) = true
         $(esc(tname_sym))
     end
 end
@@ -283,5 +284,35 @@ function schema_to_dict(schema::Schema)::Dict{String, Any}
     )
 end
 
-schema_json(schema::Schema)::String = JSON.json(schema_to_dict(schema))
+"""Deterministic canonical JSON (sorted object keys) for stable cross-process hashing."""
+function _canonical_json(io::IO, val)
+    if val isa AbstractDict
+        print(io, '{')
+        ks = sort!(collect(keys(val)); by = string)
+        for (i, k) in enumerate(ks)
+            i > 1 && print(io, ',')
+            print(io, JSON.json(String(k)), ':')
+            _canonical_json(io, val[k])
+        end
+        print(io, '}')
+    elseif val isa AbstractVector
+        print(io, '[')
+        for (i, x) in enumerate(val)
+            i > 1 && print(io, ',')
+            _canonical_json(io, x)
+        end
+        print(io, ']')
+    else
+        print(io, JSON.json(val))
+    end
+    return nothing
+end
+
+function _canonical_json(val)::String
+    io = IOBuffer()
+    _canonical_json(io, val)
+    return String(take!(io))
+end
+
+schema_json(schema::Schema)::String = _canonical_json(schema_to_dict(schema))
 schema_sha256(schema::Schema)::String = bytes2hex(SHA.sha256(schema_json(schema)))
