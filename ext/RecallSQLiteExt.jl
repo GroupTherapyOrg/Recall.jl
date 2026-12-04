@@ -9,36 +9,6 @@ mutable struct SQLiteBackend <: Recall.AbstractRecallBackend
     lock::ReentrantLock
 end
 
-function Recall.sqlite_backend(path::AbstractString, schema::Recall.Schema)::SQLiteBackend
-    db = SQLite.DB(String(path))
-    SQLite.DBInterface.execute(db, "PRAGMA foreign_keys = ON;")
-    SQLite.DBInterface.execute(db, "PRAGMA journal_mode = WAL;")
-    SQLite.DBInterface.execute(db, "PRAGMA busy_timeout = 5000;")
-    SQLite.DBInterface.execute(db, """
-        CREATE TABLE IF NOT EXISTS _recall_meta (
-            key TEXT PRIMARY KEY,
-            val TEXT NOT NULL
-        ) STRICT;
-    """)
-    SQLite.DBInterface.execute(db, "INSERT OR IGNORE INTO _recall_meta (key, val) VALUES ('commit_ver', '0');")
-    SQLite.DBInterface.execute(db, """
-        CREATE TABLE IF NOT EXISTS _recall_changelog (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            seq INTEGER NOT NULL,
-            table_name TEXT NOT NULL,
-            row_id TEXT NOT NULL,
-            pre_json TEXT,
-            post_json TEXT
-        ) STRICT;
-    """)
-    SQLite.DBInterface.execute(db, "CREATE INDEX IF NOT EXISTS idx_recall_changelog_seq ON _recall_changelog (seq);")
-    mp = Recall.plan(schema)
-    for stmt in Recall.compile_migration_sql(mp, :sqlite)
-        SQLite.DBInterface.execute(db, stmt)
-    end
-    return SQLiteBackend(db, ReentrantLock())
-end
-
 function _exec_close!(db::SQLite.DB, sql::AbstractString, params = ())
     stmt = SQLite.Stmt(db, sql)
     try
@@ -72,6 +42,36 @@ function _query_one_val(db::SQLite.DB, sql::AbstractString, col::Symbol, fallbac
     end
 end
 
+function Recall.sqlite_backend(path::AbstractString, schema::Recall.Schema)::SQLiteBackend
+    db = SQLite.DB(String(path))
+    _exec_close!(db, "PRAGMA foreign_keys = ON;")
+    _exec_close!(db, "PRAGMA journal_mode = WAL;")
+    _exec_close!(db, "PRAGMA busy_timeout = 5000;")
+    _exec_close!(db, """
+        CREATE TABLE IF NOT EXISTS _recall_meta (
+            key TEXT PRIMARY KEY,
+            val TEXT NOT NULL
+        ) STRICT;
+    """)
+    _exec_close!(db, "INSERT OR IGNORE INTO _recall_meta (key, val) VALUES ('commit_ver', '0');")
+    _exec_close!(db, """
+        CREATE TABLE IF NOT EXISTS _recall_changelog (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            seq INTEGER NOT NULL,
+            table_name TEXT NOT NULL,
+            row_id TEXT NOT NULL,
+            pre_json TEXT,
+            post_json TEXT
+        ) STRICT;
+    """)
+    _exec_close!(db, "CREATE INDEX IF NOT EXISTS idx_recall_changelog_seq ON _recall_changelog (seq);")
+    mp = Recall.plan(schema)
+    for stmt in Recall.compile_migration_sql(mp, :sqlite)
+        _exec_close!(db, stmt)
+    end
+    return SQLiteBackend(db, ReentrantLock())
+end
+
 function Recall.backend_version(b::SQLiteBackend)::Int64
     return lock(b.lock) do
         v = _query_one_val(b.db, "SELECT val FROM _recall_meta WHERE key = 'commit_ver'", :val, "0")
@@ -90,14 +90,11 @@ end
 
 function Recall.backend_get(b::SQLiteBackend, td::Recall.TableDef, id::String)::Union{Nothing, Dict{String, Any}}
     return lock(b.lock) do
-        q = SQLite.DBInterface.execute(b.db, "SELECT * FROM \"$(td.name)\" WHERE \"id\" = ? LIMIT 1", (id,))
-        try
+        return _query_rows(b.db, "SELECT * FROM \"$(td.name)\" WHERE \"id\" = ? LIMIT 1", (id,)) do q
             for row in q
                 return _sqlite_row_to_dict(td, row)
             end
             return nothing
-        finally
-            SQLite.DBInterface.close!(q)
         end
     end
 end
@@ -141,13 +138,10 @@ function Recall.backend_query(
     push!(params, limit)
     return lock(b.lock) do
         out = Dict{String, Any}[]
-        q = SQLite.DBInterface.execute(b.db, sql, Tuple(params))
-        try
+        _query_rows(b.db, sql, Tuple(params)) do q
             for row in q
                 push!(out, _sqlite_row_to_dict(td, row))
             end
-        finally
-            SQLite.DBInterface.close!(q)
         end
         out
     end
@@ -244,15 +238,12 @@ end
 function Recall.backend_changes_since(b::SQLiteBackend, since_ver::Int64)::Vector{Recall.ChangeRecord}
     return lock(b.lock) do
         out = Recall.ChangeRecord[]
-        q = SQLite.DBInterface.execute(b.db, "SELECT seq, table_name, row_id, pre_json, post_json FROM _recall_changelog WHERE seq > ? ORDER BY id ASC", (since_ver,))
-        try
+        _query_rows(b.db, "SELECT seq, table_name, row_id, pre_json, post_json FROM _recall_changelog WHERE seq > ? ORDER BY id ASC", (since_ver,)) do q
             for ch_row in q
                 pre = ch_row.pre_json === missing ? nothing : JSON.parse(String(ch_row.pre_json))
                 post = ch_row.post_json === missing ? nothing : JSON.parse(String(ch_row.post_json))
                 push!(out, Recall.ChangeRecord(Int64(ch_row.seq), String(ch_row.table_name), String(ch_row.row_id), pre, post))
             end
-        finally
-            SQLite.DBInterface.close!(q)
         end
         out
     end
