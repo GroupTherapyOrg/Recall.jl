@@ -35,11 +35,15 @@ function Recall.compile_edge_bundle(
         ename = String(entry[1])
         efn = entry[2]
         eargs = entry[3]
+        fkind = length(entry) >= 4 ? String(entry[4]) : "mutation"
+        fauth = length(entry) >= 5 ? String(entry[5]) : "required"
         wasm = WasmTarget.compile(efn, eargs; host_modules = ["recall_db"], opt_level = opt_level)
         wfile = "$(ename).wasm"
         write(joinpath(out_dir, wfile), wasm)
         push!(fn_manifests, Dict{String, Any}(
             "name" => ename,
+            "kind" => fkind,
+            "auth" => fauth,
             "wasm_file" => wfile,
             "bytes" => length(wasm),
             "sha256" => bytes2hex(SHA.sha256(wasm)),

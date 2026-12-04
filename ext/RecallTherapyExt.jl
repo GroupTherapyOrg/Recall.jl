@@ -11,6 +11,8 @@ struct MutationHandle{F}
     udf_path::String
 end
 
+(h::MutationHandle)(args...; kwargs...) = (h.udf_path, args, kwargs)
+
 """
     recall_client_js() -> String
 
@@ -28,7 +30,7 @@ function recall_client_js()::String
   var bp = (document.documentElement.getAttribute('data-base-path') || '').replace(/\/+$/, '');
   var ws = null, nextSubId = 1, nextReqId = 1, lastSeq = 0, hiddenTimer = null, idleTimer = null;
   var subs = new Map(), pendingMods = [], batchTimer = null, pendingMuts = new Map();
-  var colBuf = new Map(), frameListeners = [], statusListeners = [];
+  var colBuf = new Map(), colSchemas = new Map(), frameListeners = [], statusListeners = [];
   function emitFrame(dir, msg) {
     for (var i = 0; i < frameListeners.length; i++) { try { frameListeners[i](dir, msg); } catch {} }
   }
@@ -158,6 +160,7 @@ function recall_client_js()::String
   window.__recall = {
     subscribe: subscribe,
     mutate: mutate,
+    setColumns: function(qid, cols) { colSchemas.set(String(qid), Array.isArray(cols) ? cols : []); },
     onFrame: function(cb) { frameListeners.push(cb); },
     onStatus: function(cb) { statusListeners.push(cb); },
     _buf: colBuf
@@ -165,15 +168,22 @@ function recall_client_js()::String
   window.__tw_ext = window.__tw_ext || {};
   window.__tw_ext.Recall = function(_el, _io) {
     var curRows = [];
+    var curCols = null;
     var argBuf = [];
+    function colVal(col, row) {
+      var r = curRows[row];
+      if (!r) return undefined;
+      var k = (curCols && curCols[col] != null) ? curCols[col] : Object.keys(r)[col];
+      return r[k];
+    }
     return {
       recall: {
-        bind_rows: function(qidIdx) { curRows = colBuf.get('q' + qidIdx) || []; return curRows.length | 0; },
-        i32: function(col, row) { var r = curRows[row]; if (!r) return 0; var v = r[Object.keys(r)[col]]; return (typeof v === 'boolean' ? (v ? 1 : 0) : Number(v || 0)) | 0; },
-        i64: function(col, row) { var r = curRows[row]; if (!r) return 0n; var v = r[Object.keys(r)[col]]; return BigInt(v == null ? 0 : v); },
-        f64: function(col, row) { var r = curRows[row]; if (!r) return 0; var v = r[Object.keys(r)[col]]; return Number(v || 0); },
-        str: function(col, row) { var r = curRows[row]; if (!r) return ''; var v = r[Object.keys(r)[col]]; return v == null ? '' : String(v); },
-        is_null: function(col, row) { var r = curRows[row]; if (!r) return 1; var v = r[Object.keys(r)[col]]; return (v === null || v === undefined) ? 1 : 0; },
+        bind_rows: function(qidIdx) { var k = 'q' + qidIdx; curRows = colBuf.get(k) || []; curCols = colSchemas.get(k) || null; return curRows.length | 0; },
+        i32: function(col, row) { var v = colVal(col, row); return (typeof v === 'boolean' ? (v ? 1 : 0) : Number(v || 0)) | 0; },
+        i64: function(col, row) { var v = colVal(col, row); return BigInt(v == null ? 0 : v); },
+        f64: function(col, row) { var v = colVal(col, row); return Number(v || 0); },
+        str: function(col, row) { var v = colVal(col, row); return v == null ? '' : String(v); },
+        is_null: function(col, row) { var v = colVal(col, row); return (v === null || v === undefined) ? 1 : 0; },
         arg_reset: function() { argBuf = []; },
         arg_str: function(s) { argBuf.push(String(s)); },
         arg_i64: function(n) { argBuf.push(String(n)); },
