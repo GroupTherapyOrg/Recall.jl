@@ -21,7 +21,7 @@ end
 @noinline _rc_mut_invoke(p::Therapy.WasmTarget.WasmExternRef)::Nothing = ccall((:mut_invoke, "recall"), Cvoid, (Therapy.WasmTarget.WasmExternRef,), p)
 
 @inline _push_mut_arg(v::String) = _rc_arg_str(Therapy.WasmTarget.to_js_string(v))
-@inline _push_mut_arg(v::Recall.Id) = _rc_arg_str(Therapy.WasmTarget.to_js_string(v.value))
+@inline _push_mut_arg(v::Recall.Id) = _rc_arg_str(Therapy.WasmTarget.to_js_string(v.val))
 @inline _push_mut_arg(v::Recall.EpochMs) = _rc_arg_i64(v.ms)
 @inline _push_mut_arg(v::Bool) = _rc_arg_bool(v ? Int32(1) : Int32(0))
 @inline _push_mut_arg(v::Int64) = _rc_arg_i64(v)
@@ -29,11 +29,50 @@ end
 @inline _push_mut_arg(v::Float64) = _rc_arg_f64(v)
 @inline _push_mut_arg(::Nothing) = _rc_arg_null()
 
-function (h::MutationHandle)(args...)
+# Fixed-arity callable methods avoid Core._apply_iterate vararg splatting so
+# WasmTarget compiles every mutation call site to zero-allocation WasmGC.
+function (h::MutationHandle)()::Nothing
     _rc_arg_reset()
-    for a in args
-        _push_mut_arg(a)
-    end
+    _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
+    return nothing
+end
+function (h::MutationHandle)(a)::Nothing
+    _rc_arg_reset()
+    _push_mut_arg(a)
+    _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
+    return nothing
+end
+function (h::MutationHandle)(a, b)::Nothing
+    _rc_arg_reset()
+    _push_mut_arg(a)
+    _push_mut_arg(b)
+    _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
+    return nothing
+end
+function (h::MutationHandle)(a, b, c)::Nothing
+    _rc_arg_reset()
+    _push_mut_arg(a)
+    _push_mut_arg(b)
+    _push_mut_arg(c)
+    _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
+    return nothing
+end
+function (h::MutationHandle)(a, b, c, d)::Nothing
+    _rc_arg_reset()
+    _push_mut_arg(a)
+    _push_mut_arg(b)
+    _push_mut_arg(c)
+    _push_mut_arg(d)
+    _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
+    return nothing
+end
+function (h::MutationHandle)(a, b, c, d, e)::Nothing
+    _rc_arg_reset()
+    _push_mut_arg(a)
+    _push_mut_arg(b)
+    _push_mut_arg(c)
+    _push_mut_arg(d)
+    _push_mut_arg(e)
     _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
     return nothing
 end
@@ -176,7 +215,7 @@ function recall_client_js()::String
 (function(){
   if (window.__recall) return;
   var bp = (document.documentElement.getAttribute('data-base-path') || '').replace(/\/+$/, '');
-  var ws = null, nextSubId = 1, nextReqId = 1, lastSeq = 0, hiddenTimer = null, idleTimer = null;
+  var ws = null, wsBase = '', nextSubId = 1, nextReqId = 1, lastSeq = 0, hiddenTimer = null, idleTimer = null;
   var subs = new Map(), pendingMods = [], batchTimer = null, pendingMuts = new Map();
   var colBuf = new Map(), colSchemas = new Map(), frameListeners = [], statusListeners = [];
   function emitFrame(dir, msg) {
@@ -190,11 +229,16 @@ function recall_client_js()::String
     ws.send(JSON.stringify(obj));
   }
 
+  function recallBase() {
+    var el = document.querySelector('[data-recall-base]');
+    if (el) return el.getAttribute('data-recall-base').replace(/\/+$/, '');
+    return bp + '/_recall';
+  }
   function wsUrl() {
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return proto + '//' + location.host + bp + '/_recall/ws';
+    return proto + '//' + location.host + recallBase() + '/ws';
   }
-  function rpcUrl() { return bp + '/_recall/rpc'; }
+  function rpcUrl() { return recallBase() + '/rpc'; }
 
   function resetIdle() {
     if (idleTimer) clearTimeout(idleTimer);
@@ -221,7 +265,13 @@ function recall_client_js()::String
   }
 
   function ensureWs() {
+    var curBase = recallBase();
+    if (ws && wsBase !== curBase) {
+      try { ws.close(1000, 'base_changed'); } catch {}
+      ws = null;
+    }
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    wsBase = curBase;
     emitStatus('connecting');
     ws = new WebSocket(wsUrl());
     ws.onopen = function() {
@@ -311,6 +361,7 @@ function recall_client_js()::String
     setColumns: function(qid, cols) { colSchemas.set(String(qid), Array.isArray(cols) ? cols : []); },
     onFrame: function(cb) { frameListeners.push(cb); },
     onStatus: function(cb) { statusListeners.push(cb); },
+    recallBase: recallBase,
     _buf: colBuf
   };
   window.__tw_ext = window.__tw_ext || {};
@@ -362,7 +413,9 @@ function Recall.mount!(
     recall_app::Recall.RecallApp;
     auth_resolver::Function = (_req) -> nothing,
     dev_mode::Bool = true,
+    base_path::AbstractString = "/_recall",
 )
+    bp = rstrip(String(base_path), '/')
     Therapy.register_host_extension!(Therapy.HostExtension(
         name = "Recall",
         host_modules = ["recall"],
@@ -376,26 +429,26 @@ function Recall.mount!(
         app.head_extra = isempty(app.head_extra) ? script_tag : (app.head_extra * "\n" * script_tag)
     end
 
-    # HTTP middleware for /_recall/*
+    # HTTP middleware for $(bp)/*
     recall_mw = function (handler)
         return function (req)
             target = String(req.target)
             path = split(target, "?")[1]
-            if path == "/_recall/rpc" && uppercase(String(req.method)) == "POST"
+            if path == "$(bp)/rpc" && uppercase(String(req.method)) == "POST"
                 auth = auth_resolver(req)
                 body = Therapy.json_body(req)
                 body === nothing && return Therapy.json_response(Dict("ok" => false, "errorCode" => "empty_body"); status = 400)
                 st, payload = Recall.handle_rpc_request(recall_app, body; auth = auth)
                 return Therapy.json_response(payload; status = st, headers = ["Cache-Control" => "private, no-store"])
-            elseif dev_mode && path == "/_recall/status" && uppercase(String(req.method)) == "GET"
+            elseif dev_mode && path == "$(bp)/status" && uppercase(String(req.method)) == "GET"
                 return Therapy.json_response(Recall.status_payload(recall_app); headers = ["Cache-Control" => "no-store"])
-            elseif dev_mode && path == "/_recall/schema" && uppercase(String(req.method)) == "GET"
+            elseif dev_mode && path == "$(bp)/schema" && uppercase(String(req.method)) == "GET"
                 sd = Recall.schema_to_dict(recall_app.schema)
                 mp = Recall.plan(recall_app.schema)
                 sd["sqlite_ddl"] = Recall.compile_migration_sql(mp, :sqlite)
                 sd["postgres_ddl"] = Recall.compile_migration_sql(mp, :postgres)
                 return Therapy.json_response(sd; headers = ["Cache-Control" => "no-store"])
-            elseif dev_mode && path == "/_recall/plan" && uppercase(String(req.method)) == "GET"
+            elseif dev_mode && path == "$(bp)/plan" && uppercase(String(req.method)) == "GET"
                 mp = Recall.plan(recall_app.schema)
                 return Therapy.json_response(Dict(
                     "safety" => String(mp.safety),
@@ -418,7 +471,7 @@ function Recall.mount!(
             return next(req)
         end
     end
-    Therapy.websocket("/_recall/ws"; middleware = Function[ws_auth_mw]) do ws
+    Therapy.websocket("$(bp)/ws"; middleware = Function[ws_auth_mw]) do ws
         ws_auth = ws_auth_slot[]
         ws_auth_slot[] = nothing
         cid = string(UUIDs.uuid4())
