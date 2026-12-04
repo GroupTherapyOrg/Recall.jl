@@ -171,9 +171,10 @@ function query(
     (1 <= limit <= 1000) || throw(RecallError(:invalid_limit, "limit must be between 1 and 1000"))
     td = ctx.schema[T]
     ix = _validate_index_query(td, index_name, eq, range)
-    eq_vals = Any[lower_value(v, :sqlite) for v in eq]
-    rlo = range === nothing ? nothing : lower_value(range[1], :sqlite)
-    rhi = range === nothing ? nothing : lower_value(range[2], :sqlite)
+    dialect = backend_dialect(ctx.backend)
+    eq_vals = Any[lower_value(v, dialect) for v in eq]
+    rlo = range === nothing ? nothing : lower_value(range[1], dialect)
+    rhi = range === nothing ? nothing : lower_value(range[2], dialect)
     entry = ReadEntry(td.name, String(ix.name), eq_vals, rlo, rhi)
     push!(ctx.read_set.entries, entry)
     raw_rows = backend_query(ctx.backend, td, ix, eq_vals, rlo, rhi, order, limit)
@@ -273,7 +274,8 @@ function paginate(
         end
         c_id = String(parsed["id"])
         lifted_v = lift_value(tail_cdef.julia_type, parsed["v"])
-        c_tail_storage = lower_value(lifted_v, :sqlite)
+        dialect = backend_dialect(ctx.backend)
+        c_tail_storage = lower_value(lifted_v, dialect)
         if has_range_col && c_tail_storage !== nothing
             range_bounds = if order === :asc
                 (lifted_v, nothing)
@@ -286,9 +288,10 @@ function paginate(
     fetch_limit = cursor !== nothing && !isempty(cursor) ? min(1000, limit + 17) : (limit + 1)
     rows = query(ctx, T, index_name; eq = eq, range = range_bounds, order = order, limit = fetch_limit)
     if c_id !== nothing
+        dialect = backend_dialect(ctx.backend)
         filtered = T[]
         for r in rows
-            rv = lower_value(getfield(r, tail_col), :sqlite)
+            rv = lower_value(getfield(r, tail_col), dialect)
             rid = r.id.val
             cmp_v = _compare_sql_val(rv, c_tail_storage)
             after = if order === :asc
@@ -314,14 +317,14 @@ function paginate(
     return PageResult{T}(items, next_cur, has_more)
 end
 
-function _struct_to_storage_dict(td::TableDef, row::T)::Dict{String, Any} where {T}
+function _struct_to_storage_dict(td::TableDef, row::T, dialect::Symbol = :sqlite)::Dict{String, Any} where {T}
     d = Dict{String, Any}()
     for col in td.columns
         v = getfield(row, col.name)
         if v isa AbstractFloat
             check_finite(v, col.name)
         end
-        d[String(col.name)] = lower_value(v, :sqlite)
+        d[String(col.name)] = lower_value(v, dialect)
     end
     return d
 end
@@ -331,7 +334,7 @@ function Base.insert!(ctx::MutationCtx, ::Type{T}; kwargs...)::T where {T}
     length(ctx.write_set.ops) >= ctx.max_writes && throw(RecallError(:write_limit_exceeded, "Exceeded max writes per mutation ($(ctx.max_writes))"))
     td = ctx.schema[T]
     row = T(; kwargs...)
-    d = _struct_to_storage_dict(td, row)
+    d = _struct_to_storage_dict(td, row, backend_dialect(ctx.backend))
     id_str = String(row.id)
     push!(ctx.write_set.ops, WriteOp(:insert, td.name, id_str, d))
     ctx.pending_rows[(td.name, id_str)] = d
@@ -349,6 +352,7 @@ function patch!(ctx::MutationCtx, row::T; kwargs...)::T where {T}
     for k in keys(kw)
         (k in valid_cols) || throw(RecallError(:unknown_column, "Table `$(td.name)` has no column `$k`"; status = 400))
     end
+    dialect = backend_dialect(ctx.backend)
     vals = Any[]
     patch_dict = Dict{String, Any}()
     for col in td.columns
@@ -356,11 +360,11 @@ function patch!(ctx::MutationCtx, row::T; kwargs...)::T where {T}
         v isa AbstractFloat && check_finite(v, col.name)
         push!(vals, v)
         if haskey(kw, col.name)
-            patch_dict[String(col.name)] = lower_value(v, :sqlite)
+            patch_dict[String(col.name)] = lower_value(v, dialect)
         end
     end
     updated = T(vals...)
-    full_dict = _struct_to_storage_dict(td, updated)
+    full_dict = _struct_to_storage_dict(td, updated, dialect)
     id_str = String(updated.id)
     push!(ctx.write_set.ops, WriteOp(:patch, td.name, id_str, patch_dict))
     ctx.pending_rows[(td.name, id_str)] = full_dict
@@ -371,7 +375,7 @@ end
 function Base.replace!(ctx::MutationCtx, row::T)::T where {T}
     length(ctx.write_set.ops) >= ctx.max_writes && throw(RecallError(:write_limit_exceeded, "Exceeded max writes per mutation ($(ctx.max_writes))"))
     td = ctx.schema[T]
-    d = _struct_to_storage_dict(td, row)
+    d = _struct_to_storage_dict(td, row, backend_dialect(ctx.backend))
     id_str = String(row.id)
     push!(ctx.write_set.ops, WriteOp(:replace, td.name, id_str, d))
     ctx.pending_rows[(td.name, id_str)] = d
@@ -388,7 +392,8 @@ function Base.delete!(ctx::MutationCtx, ::Type{T}, id::Id{T})::Nothing where {T}
 end
 Base.delete!(ctx::MutationCtx, row::T) where {T} = Base.delete!(ctx, T, row.id)
 
-# Backend protocol methods implemented by MemoryBackend, RecallSQLiteExt
+# Backend protocol methods implemented by MemoryBackend, RecallSQLiteExt, RecallPostgresExt
+backend_dialect(::AbstractRecallBackend)::Symbol = :sqlite
 function backend_version(::AbstractRecallBackend)::Int64
     error("backend_version not implemented")
 end

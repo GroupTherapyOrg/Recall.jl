@@ -28,7 +28,7 @@ Building a database-backed web app in Julia usually splinters the codebase acros
 
 **Migrations are declarative and legible to coding agents.** Following Drizzle's snapshot-diff design, Recall compares your current `@table` structs against the previous schema snapshot and produces a structured migration plan. Safe additive changes compile directly to `STRICT` SQLite and zero-downtime PostgreSQL statements, while destructive changes are flagged before they run. During development, Recall exposes machine-readable JSON at `/_recall/status`, `/_recall/schema`, and `/_recall/plan` so both developers and coding agents can inspect the exact database state without guessing.
 
-**Zero lock-in and a minimal core.** Core `Recall.jl` depends only on Julia standard libraries, `JSON.jl`, and `StructUtils.jl`. It pulls in no HTTP server and no compiled binary artifacts (`_jll` packages), so it loads quickly and never conflicts with Pluto or `Snapshot.jl`. Storage engines and framework bridges load as optional Julia package extensions for `SQLite.jl`, `Postgres.jl`, `Therapy.jl`, `WasmTarget.jl`, and `OAuth.jl`.
+**Zero lock-in and a minimal core.** Core `Recall.jl` depends only on Julia standard libraries, `JSON.jl`, and `StructUtils.jl`. It pulls in no HTTP server and no compiled binary artifacts (`_jll` packages), so it loads quickly and never conflicts with Pluto or `Snapshot.jl`. Storage engines and framework bridges load as optional Julia package extensions for `SQLite.jl`, `Postgres.jl`, `Therapy.jl`, and `WasmTarget.jl`.
 
 ## Live Browser Example
 
