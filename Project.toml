@@ -1,0 +1,41 @@
+name = "Recall"
+uuid = "b7e3c4a2-8d51-4e92-a31f-6c8e9f2a1d04"
+authors = ["Dale Black <djblack@uci.edu>"]
+version = "0.1.0"
+
+# Zero HTTP.jl and zero _jll binary artifacts in core [deps] so Recall.jl
+# installs cleanly in both Pluto/Snapshot.jl (HTTP 1.x) and Therapy.jl (HTTP 2.x).
+[deps]
+Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+StructUtils = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
+UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
+
+[weakdeps]
+OAuth = "f34f8e7d-2f93-4e0c-9a0b-7c4d3e2f1a01"
+Postgres = "c9e2a4b0-7d3e-4b2c-9f1a-5d6e7f8a9b0c"
+SQLite = "0aa819cd-b072-5ff4-a722-6bc24af294d9"
+Therapy = "b2c3d4e5-f6a7-8901-bcde-f12345678901"
+WasmTarget = "9f3a1415-1112-405b-ae89-c61daf9872bd"
+
+[extensions]
+RecallOAuthExt = "OAuth"
+RecallPostgresExt = "Postgres"
+RecallSQLiteExt = "SQLite"
+RecallTherapyExt = "Therapy"
+RecallWasmExt = "WasmTarget"
+
+[compat]
+JSON = "1"
+StructUtils = "2"
+julia = "1.12"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]

@@ -1,7 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 100" width="480" height="100">
-  <rect width="480" height="100" fill="#111110"/>
-  
-  <text x="28" y="72" font-family="'Optima', 'Palatino Linotype', 'Book Antiqua', serif" font-weight="300" font-size="76" fill="#d4d0c8" letter-spacing="6">
-    <tspan>Recall</tspan><tspan fill="#cb3c33" opacity="0.45">.</tspan><tspan fill="#9558b2" opacity="0.40">j</tspan><tspan fill="#4063d8" opacity="0.40">l</tspan>
-  </text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" role="img" aria-label="Recall.jl">
+  <path d="M18 30 L18 72 C18 80, 82 80, 82 72 L82 30" fill="#1C1917" stroke="#FBF8F1" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M18 52 C18 60, 82 60, 82 52" fill="none" stroke="#FBF8F1" stroke-width="5" stroke-linecap="round"/>
+  <ellipse cx="50" cy="30" rx="32" ry="12" fill="#A970C6" stroke="#FBF8F1" stroke-width="5"/>
+  <circle cx="76" cy="24" r="9.5" fill="#5CB85C" stroke="#FBF8F1" stroke-width="4.5"/>
 </svg>
