@@ -89,7 +89,7 @@ Open `http://127.0.0.1:8090` in two browser tabs side by side. Switch the second
 
 **Local and self-hosted storage.** Add `SQLite.jl` to persist data to a single local file in WAL mode with `STRICT` tables and foreign-key enforcement. Add `Postgres.jl` from `JuliaDatabases` to connect to any PostgreSQL instance with `LISTEN` and `NOTIFY` fan-out across application processes.
 
-**Edge deployment with snapshot.show.** When `WasmTarget.jl` is loaded, `Recall.build_bundle` compiles your `@table` schema, migration plan, and WebAssembly-compatible database functions into a portable `recall.bundle.json` and `.wasm` artifact. On [snapshot.show](https://snapshot.show), each repository runs on its own isolated origin backed by a per-project SQLite Durable Object and sandboxed WebAssembly execution, keeping small Julia apps and interactive demos near zero cost to host.
+**Edge deployment with snapshot.show.** When `WasmTarget.jl` is loaded, `Recall.build_bundle` compiles your `@table` schema, migration plan, and WebAssembly-compatible database functions into a portable `recall.bundle.json` and `.wasm` artifact. On [snapshot.show](https://snapshot.show), each repository runs on its own isolated origin backed by a per-project SQLite Durable Object and sandboxed WebAssembly execution, delivering fast, isolated full-stack Julia apps with no servers to configure.
 
 ## Related Packages
 
