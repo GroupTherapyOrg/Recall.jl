@@ -11,7 +11,155 @@ struct MutationHandle{F}
     udf_path::String
 end
 
-(h::MutationHandle)(args...; kwargs...) = (h.udf_path, args, kwargs)
+@noinline _rc_arg_reset()::Nothing = ccall((:arg_reset, "recall"), Cvoid, ())
+@noinline _rc_arg_str(s::Therapy.WasmTarget.WasmExternRef)::Nothing = ccall((:arg_str, "recall"), Cvoid, (Therapy.WasmTarget.WasmExternRef,), s)
+@noinline _rc_arg_i64(v::Int64)::Nothing = ccall((:arg_i64, "recall"), Cvoid, (Int64,), v)
+@noinline _rc_arg_i32(v::Int32)::Nothing = ccall((:arg_i32, "recall"), Cvoid, (Int32,), v)
+@noinline _rc_arg_f64(v::Float64)::Nothing = ccall((:arg_f64, "recall"), Cvoid, (Float64,), v)
+@noinline _rc_arg_bool(v::Int32)::Nothing = ccall((:arg_bool, "recall"), Cvoid, (Int32,), v)
+@noinline _rc_arg_null()::Nothing = ccall((:arg_null, "recall"), Cvoid, ())
+@noinline _rc_mut_invoke(p::Therapy.WasmTarget.WasmExternRef)::Nothing = ccall((:mut_invoke, "recall"), Cvoid, (Therapy.WasmTarget.WasmExternRef,), p)
+
+@inline _push_mut_arg(v::String) = _rc_arg_str(Therapy.WasmTarget.to_js_string(v))
+@inline _push_mut_arg(v::Recall.Id) = _rc_arg_str(Therapy.WasmTarget.to_js_string(v.value))
+@inline _push_mut_arg(v::Recall.EpochMs) = _rc_arg_i64(v.ms)
+@inline _push_mut_arg(v::Bool) = _rc_arg_bool(v ? Int32(1) : Int32(0))
+@inline _push_mut_arg(v::Int64) = _rc_arg_i64(v)
+@inline _push_mut_arg(v::Int32) = _rc_arg_i32(v)
+@inline _push_mut_arg(v::Float64) = _rc_arg_f64(v)
+@inline _push_mut_arg(::Nothing) = _rc_arg_null()
+
+function (h::MutationHandle)(args...)
+    _rc_arg_reset()
+    for a in args
+        _push_mut_arg(a)
+    end
+    _rc_mut_invoke(Therapy.WasmTarget.to_js_string(h.udf_path))
+    return nothing
+end
+
+struct _QueryBinding
+    data_sig_id::UInt64
+    loading_sig_id::UInt64
+    err_sig_id::UInt64
+    row_type::DataType
+    udf_path::String
+    kwargs::Dict{String, Any}
+end
+
+const _QUERY_BINDINGS = Dict{UInt64, _QueryBinding}()
+
+function _pull_field_expr(FT, col_expr, row_sym)
+    if FT isa Union && Nothing <: FT
+        inner = FT.a === Nothing ? FT.b : FT.a
+        inner_expr = _pull_field_expr(inner, col_expr, row_sym)
+        return :(_rc_is_null($col_expr, $row_sym) != Int32(0) ? nothing : $inner_expr)
+    elseif FT === String
+        return :(_WT.from_js_string(_rc_str($col_expr, $row_sym)))
+    elseif FT <: Recall.Id
+        return :($FT(_WT.from_js_string(_rc_str($col_expr, $row_sym))))
+    elseif FT === Recall.EpochMs
+        return :($(Recall.EpochMs)(_rc_i64($col_expr, $row_sym)))
+    elseif FT === Bool
+        return :(_rc_i32($col_expr, $row_sym) != Int32(0))
+    elseif FT === Int64
+        return :(_rc_i64($col_expr, $row_sym))
+    elseif FT === Int32
+        return :(_rc_i32($col_expr, $row_sym))
+    elseif FT === Float64
+        return :(_rc_f64($col_expr, $row_sym))
+    else
+        error("RecallTherapyExt: unsupported @table field type $(FT) in pull-cursor decoder")
+    end
+end
+
+function _recall_phase2_exprs(analysis, sig_idx, _island_mod)
+    extra_p2 = Expr[]
+    extra_keep = Expr[]
+    matched = Tuple{Int, _QueryBinding}[]
+    for sig in analysis.signals
+        qb = get(_QUERY_BINDINGS, sig.id, nothing)
+        qb === nothing && continue
+        didx = get(sig_idx, qb.data_sig_id, nothing)
+        didx === nothing && continue
+        push!(matched, (didx, qb))
+    end
+    isempty(matched) && return (extra_p2, extra_keep)
+
+    push!(extra_p2, quote
+        @noinline _rc_bind_rows(qid_idx::Int32)::Int32 = ccall((:bind_rows, "recall"), Int32, (Int32,), qid_idx)
+        @noinline _rc_i32(col::Int32, row::Int32)::Int32 = ccall((:i32, "recall"), Int32, (Int32, Int32), col, row)
+        @noinline _rc_i64(col::Int32, row::Int32)::Int64 = ccall((:i64, "recall"), Int64, (Int32, Int32), col, row)
+        @noinline _rc_f64(col::Int32, row::Int32)::Float64 = ccall((:f64, "recall"), Float64, (Int32, Int32), col, row)
+        @noinline _rc_str(col::Int32, row::Int32)::_WT.WasmExternRef = ccall((:str, "recall"), _WT.WasmExternRef, (Int32, Int32), col, row)
+        @noinline _rc_is_null(col::Int32, row::Int32)::Int32 = ccall((:is_null, "recall"), Int32, (Int32, Int32), col, row)
+    end)
+
+    for (didx, qb) in matched
+        T = qb.row_type
+        fnames = fieldnames(T)
+        ftypes = fieldtypes(T)
+        lidx = get(sig_idx, qb.loading_sig_id, nothing)
+        eidx = get(sig_idx, qb.err_sig_id, nothing)
+
+        field_exprs = Expr[_pull_field_expr(ftypes[k], Int32(k - 1), :_r) for k in eachindex(fnames)]
+        push_sym = Symbol("_recall_push_s$(didx)")
+        push_name = "_recall_push_s$(didx)"
+        err_sym = Symbol("_recall_err_s$(didx)")
+        err_name = "_recall_err_s$(didx)"
+        data_setter = Symbol("_S$(didx)")
+
+        set_loading_false = lidx === nothing ? :(nothing) : :($(Symbol("_S$(lidx)"))()(false))
+        set_err_empty = eidx === nothing ? :(nothing) : :($(Symbol("_S$(eidx)"))()(""))
+        set_err_msg = eidx === nothing ? :(nothing) : :($(Symbol("_S$(eidx)"))()(_WT.from_js_string(_Therapy._wasm_dom_take_str())))
+
+        push!(extra_p2, quote
+            Base.@ccallable $push_name function $push_sym(qid_idx::Int32)::Nothing
+                @noinline
+                n = _rc_bind_rows(qid_idx)
+                rows = Vector{$T}(undef, Int(n))
+                _r = Int32(0)
+                while _r < n
+                    @inbounds rows[Int(_r) + 1] = $T($(field_exprs...))
+                    _r += Int32(1)
+                end
+                _batch_start()
+                $data_setter()(rows)
+                $set_loading_false
+                $set_err_empty
+                _batch_end()
+                return nothing
+            end
+
+            Base.@ccallable $err_name function $err_sym()::Nothing
+                @noinline
+                _batch_start()
+                $set_loading_false
+                $set_err_msg
+                _batch_end()
+                return nothing
+            end
+        end)
+        push!(extra_keep, :($push_sym(Int32(0))))
+        push!(extra_keep, :($err_sym()))
+    end
+    return (extra_p2, extra_keep)
+end
+
+function _recall_hydrate_js(analysis, sig_idx, _component_name)
+    lines = String[]
+    for sig in analysis.signals
+        qb = get(_QUERY_BINDINGS, sig.id, nothing)
+        qb === nothing && continue
+        didx = get(sig_idx, qb.data_sig_id, nothing)
+        didx === nothing && continue
+        cols_json = JSON.json([String(fn) for fn in fieldnames(qb.row_type)])
+        kw_json = JSON.json(qb.kwargs)
+        udf_json = JSON.json(qb.udf_path)
+        push!(lines, "(function(){if(!window.__recall)return;var sub=window.__recall.subscribe($(udf_json),[],$(kw_json),function(){ex._recall_push_s$(didx)(Number(sub.qid.slice(1))|0);_io.present();},function(code,msg){_io.setStr(String((code||'error')+': '+(msg||'')));ex._recall_err_s$(didx)();_io.present();});window.__recall.setColumns(sub.qid,$(cols_json));island._therapyUnsubs.push(sub.unsub);})();")
+    end
+    return lines
+end
 
 """
     recall_client_js() -> String
@@ -188,6 +336,9 @@ function recall_client_js()::String
         arg_str: function(s) { argBuf.push(String(s)); },
         arg_i64: function(n) { argBuf.push(String(n)); },
         arg_i32: function(n) { argBuf.push(n | 0); },
+        arg_f64: function(n) { argBuf.push(Number(n)); },
+        arg_bool: function(n) { argBuf.push(!!n); },
+        arg_null: function() { argBuf.push(null); },
         mut_invoke: function(udfPath) { mutate(String(udfPath), argBuf.slice(), {}); argBuf = []; }
       }
     };
@@ -216,6 +367,8 @@ function Recall.mount!(
         name = "Recall",
         host_modules = ["recall"],
         runtime_js = recall_client_js,
+        phase2_exprs = _recall_phase2_exprs,
+        hydrate_js = _recall_hydrate_js,
     ))
 
     script_tag = "<script>$(recall_client_js())</script>"
@@ -294,10 +447,18 @@ Inside a `Therapy.@island`: always creates a concrete `Signal{Vector{T}}` (never
 `err::Signal{String}` signals so `KeyedForRuntime` & `WasmTarget.TrimVerifier`
 stay 100% concrete and static `Therapy.build` never touches the DB.
 """
-function Recall.use_query(::Type{Vector{T}}, _fn; kwargs...) where {T}
+function Recall.use_query(::Type{Vector{T}}, fn; kwargs...) where {T}
     data, _set_data = Therapy.create_signal(T[])
     loading, _set_loading = Therapy.create_signal(true)
     err, _set_err = Therapy.create_signal("")
+    _QUERY_BINDINGS[data.signal.id] = _QueryBinding(
+        data.signal.id,
+        loading.signal.id,
+        err.signal.id,
+        T,
+        String(nameof(fn)),
+        Dict{String, Any}(String(k) => v for (k, v) in kwargs),
+    )
     return (data, loading, err)
 end
 
