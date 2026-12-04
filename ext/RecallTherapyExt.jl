@@ -28,7 +28,17 @@ function recall_client_js()::String
   var bp = (document.documentElement.getAttribute('data-base-path') || '').replace(/\/+$/, '');
   var ws = null, nextSubId = 1, nextReqId = 1, lastSeq = 0, hiddenTimer = null, idleTimer = null;
   var subs = new Map(), pendingMods = [], batchTimer = null, pendingMuts = new Map();
-  var colBuf = new Map();
+  var colBuf = new Map(), frameListeners = [], statusListeners = [];
+  function emitFrame(dir, msg) {
+    for (var i = 0; i < frameListeners.length; i++) { try { frameListeners[i](dir, msg); } catch {} }
+  }
+  function emitStatus(state) {
+    for (var i = 0; i < statusListeners.length; i++) { try { statusListeners[i](state, lastSeq); } catch {} }
+  }
+  function sendFrame(obj) {
+    emitFrame('out', obj);
+    ws.send(JSON.stringify(obj));
+  }
 
   function wsUrl() {
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -53,7 +63,7 @@ function recall_client_js()::String
     batchTimer = null;
     if (!pendingMods.length || !ws || ws.readyState !== 1) return;
     var mods = pendingMods.splice(0, pendingMods.length);
-    ws.send(JSON.stringify({ type: 'ModifyQuerySet', modifications: mods }));
+    sendFrame({ type: 'ModifyQuerySet', modifications: mods });
   }
   function queueMod(mod) {
     pendingMods.push(mod);
@@ -62,19 +72,22 @@ function recall_client_js()::String
 
   function ensureWs() {
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+    emitStatus('connecting');
     ws = new WebSocket(wsUrl());
     ws.onopen = function() {
       resetIdle();
+      emitStatus('connected');
       var mods = [];
       subs.forEach(function(s, qid){ mods.push({ type: 'Add', queryId: qid, udfPath: s.udfPath, args: s.args, kwargs: s.kwargs }); });
-      if (mods.length) ws.send(JSON.stringify({ type: 'ModifyQuerySet', lastSeq: lastSeq, modifications: mods }));
+      if (mods.length) sendFrame({ type: 'ModifyQuerySet', lastSeq: lastSeq, modifications: mods });
       flushMods();
     };
     ws.onmessage = function(ev) {
       resetIdle();
       var msg; try { msg = JSON.parse(ev.data); } catch { return; }
+      emitFrame('in', msg);
       if (msg.type === 'Transition') {
-        if (typeof msg.endVersion === 'number') lastSeq = msg.endVersion;
+        if (typeof msg.endVersion === 'number') { lastSeq = msg.endVersion; emitStatus('connected'); }
         (msg.modifications || []).forEach(function(m) {
           var s = subs.get(String(m.queryId));
           if (!s) return;
@@ -86,6 +99,7 @@ function recall_client_js()::String
           }
         });
       } else if (msg.type === 'MutationResponse') {
+        if (typeof msg.ts === 'number') { lastSeq = Math.max(lastSeq, msg.ts); emitStatus('connected'); }
         var p = pendingMuts.get(msg.requestId);
         if (p) {
           pendingMuts.delete(msg.requestId);
@@ -99,6 +113,7 @@ function recall_client_js()::String
       }
     };
     ws.onclose = function(e) {
+      emitStatus('disconnected');
       if (e.code === 4409) window.dispatchEvent(new CustomEvent('recall:reload_required'));
       if (e.code !== 1000 && e.code !== 4001 && e.code !== 4409 && e.code !== 4410 && subs.size > 0 && document.visibilityState !== 'hidden') {
         setTimeout(ensureWs, 1000);
@@ -126,7 +141,7 @@ function recall_client_js()::String
       var rid = nextReqId++;
       return new Promise(function(resolve, reject){
         pendingMuts.set(rid, { resolve: resolve, reject: reject });
-        ws.send(JSON.stringify({ type: 'Mutation', requestId: rid, udfPath: udfPath, args: args || [], kwargs: kwargs || {} }));
+        sendFrame({ type: 'Mutation', requestId: rid, udfPath: udfPath, args: args || [], kwargs: kwargs || {} });
       });
     }
     return fetch(rpcUrl(), {
@@ -140,7 +155,13 @@ function recall_client_js()::String
     });
   }
 
-  window.__recall = { subscribe: subscribe, mutate: mutate, _buf: colBuf };
+  window.__recall = {
+    subscribe: subscribe,
+    mutate: mutate,
+    onFrame: function(cb) { frameListeners.push(cb); },
+    onStatus: function(cb) { statusListeners.push(cb); },
+    _buf: colBuf
+  };
   window.__tw_ext = window.__tw_ext || {};
   window.__tw_ext.Recall = function(_el, _io) {
     var curRows = [];
@@ -206,7 +227,11 @@ function Recall.mount!(
             elseif dev_mode && path == "/_recall/status" && uppercase(String(req.method)) == "GET"
                 return Therapy.json_response(Recall.status_payload(recall_app); headers = ["Cache-Control" => "no-store"])
             elseif dev_mode && path == "/_recall/schema" && uppercase(String(req.method)) == "GET"
-                return Therapy.json_response(Recall.schema_to_dict(recall_app.schema); headers = ["Cache-Control" => "no-store"])
+                sd = Recall.schema_to_dict(recall_app.schema)
+                mp = Recall.plan(recall_app.schema)
+                sd["sqlite_ddl"] = Recall.compile_migration_sql(mp, :sqlite)
+                sd["postgres_ddl"] = Recall.compile_migration_sql(mp, :postgres)
+                return Therapy.json_response(sd; headers = ["Cache-Control" => "no-store"])
             elseif dev_mode && path == "/_recall/plan" && uppercase(String(req.method)) == "GET"
                 mp = Recall.plan(recall_app.schema)
                 return Therapy.json_response(Dict(
@@ -223,28 +248,26 @@ function Recall.mount!(
     pushfirst!(app.middleware, recall_mw)
 
     # WebSocket upgrade route with explicit auth context capture
-    ws_auth_cache = Dict{UInt, Any}()
-    ws_auth_lock = ReentrantLock()
+    ws_auth_slot = Ref{Any}(nothing)
     ws_auth_mw = function (next)
         return function (req)
-            auth = auth_resolver(req)
-            lock(ws_auth_lock) do
-                ws_auth_cache[objectid(req)] = auth
-            end
+            ws_auth_slot[] = auth_resolver(req)
             return next(req)
         end
     end
     Therapy.websocket("/_recall/ws"; middleware = Function[ws_auth_mw]) do ws
+        ws_auth = ws_auth_slot[]
+        ws_auth_slot[] = nothing
         cid = string(UUIDs.uuid4())
         Recall.register_client!(recall_app.broker, cid, frame -> begin
-            try send(ws, frame) catch end
+            try Therapy.HTTP.WebSockets.send(ws, frame) catch end
             nothing
         end)
         try
             for raw in ws
                 msg = JSON.parse(String(raw))
-                resp = Recall.handle_sync_message!(recall_app.broker, cid, msg; auth = nothing)
-                send(ws, JSON.json(resp))
+                resp = Recall.handle_sync_message!(recall_app.broker, cid, msg; auth = ws_auth)
+                Therapy.HTTP.WebSockets.send(ws, JSON.json(resp))
             end
         finally
             Recall.unregister_client!(recall_app.broker, cid)

@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+/* Configure content sources for Tailwind v4 */
+@source "./src/routes/**/*.jl";
+@source "./../../../src/components/**/*.jl";
+
+/* Theme customizations */
+@theme {
+  --font-sans: 'Optima', 'Palatino Linotype', 'Book Antiqua', 'EB Garamond', serif;
+  --font-serif: 'EB Garamond', 'Palatino Linotype', 'Book Antiqua', Georgia, serif;
+}
+
+/* Custom base styles */
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+  pre code {
+    font-family: 'JuliaMono', 'Fira Code', 'JetBrains Mono', monospace;
+  }
+}
