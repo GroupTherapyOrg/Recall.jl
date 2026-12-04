@@ -40,20 +40,35 @@ function Recall.sqlite_backend(path::AbstractString, schema::Recall.Schema)::SQL
 end
 
 function _exec_close!(db::SQLite.DB, sql::AbstractString, params = ())
-    q = isempty(params) ? SQLite.DBInterface.execute(db, sql) : SQLite.DBInterface.execute(db, sql, params)
-    SQLite.DBInterface.close!(q)
+    stmt = SQLite.Stmt(db, sql)
+    try
+        if isempty(params)
+            SQLite.execute(stmt)
+        else
+            SQLite.execute(stmt, params)
+        end
+    finally
+        SQLite.DBInterface.close!(stmt)
+    end
     return nothing
 end
 
-function _query_one_val(db::SQLite.DB, sql::AbstractString, col::Symbol, fallback)
-    q = SQLite.DBInterface.execute(db, sql)
+function _query_rows(f::Function, db::SQLite.DB, sql::AbstractString, params = ())
+    stmt = SQLite.Stmt(db, sql)
     try
+        q = isempty(params) ? SQLite.DBInterface.execute(stmt) : SQLite.DBInterface.execute(stmt, params)
+        return f(q)
+    finally
+        SQLite.DBInterface.close!(stmt)
+    end
+end
+
+function _query_one_val(db::SQLite.DB, sql::AbstractString, col::Symbol, fallback)
+    return _query_rows(db, sql) do q
         for row in q
             return getproperty(row, col)
         end
         return fallback
-    finally
-        SQLite.DBInterface.close!(q)
     end
 end
 
@@ -150,20 +165,16 @@ function Recall.backend_commit_occ(
         try
             cur_ver = parse(Int64, String(_query_one_val(b.db, "SELECT val FROM _recall_meta WHERE key = 'commit_ver'", :val, "0")))
             if cur_ver > snapshot_ver && !isempty(read_set.entries)
-                conflict = false
-                q_cl = SQLite.DBInterface.execute(b.db, "SELECT seq, table_name, row_id, pre_json, post_json FROM _recall_changelog WHERE seq > ?", (snapshot_ver,))
-                try
+                conflict = _query_rows(b.db, "SELECT seq, table_name, row_id, pre_json, post_json FROM _recall_changelog WHERE seq > ?", (snapshot_ver,)) do q_cl
                     for ch_row in q_cl
                         pre = ch_row.pre_json === missing ? nothing : JSON.parse(String(ch_row.pre_json))
                         post = ch_row.post_json === missing ? nothing : JSON.parse(String(ch_row.post_json))
                         ch = Recall.ChangeRecord(Int64(ch_row.seq), String(ch_row.table_name), String(ch_row.row_id), pre, post)
                         if Recall.change_overlaps_read_set(ch, schema, read_set)
-                            conflict = true
-                            break
+                            return true
                         end
                     end
-                finally
-                    SQLite.DBInterface.close!(q_cl)
+                    return false
                 end
                 if conflict
                     _exec_close!(b.db, "ROLLBACK;")
@@ -178,14 +189,11 @@ function Recall.backend_commit_occ(
             changes = Recall.ChangeRecord[]
             for op in write_set.ops
                 td = schema[op.table]
-                pre = nothing
-                q_pre = SQLite.DBInterface.execute(b.db, "SELECT * FROM \"$(td.name)\" WHERE \"id\" = ? LIMIT 1", (op.id,))
-                try
+                pre = _query_rows(b.db, "SELECT * FROM \"$(td.name)\" WHERE \"id\" = ? LIMIT 1", (op.id,)) do q_pre
                     for r in q_pre
-                        pre = _sqlite_row_to_dict(td, r)
+                        return _sqlite_row_to_dict(td, r)
                     end
-                finally
-                    SQLite.DBInterface.close!(q_pre)
+                    return nothing
                 end
                 if op.kind === :insert || op.kind === :replace
                     cols = [String(c.name) for c in td.columns]
