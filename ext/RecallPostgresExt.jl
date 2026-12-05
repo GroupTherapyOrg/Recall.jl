@@ -270,7 +270,7 @@ function Recall.backend_commit_occ(
                     ks = sort(collect(keys(op.data)))
                     isempty(ks) && continue
                     sets = join(["\"$k\" = $(_pg_placeholder(col_by_name[k], i))" for (i, k) in enumerate(ks)], ", ")
-                    vals = Tuple(Any[_pg_bind_val(op.data[k]) for k in ks]..., op.id)
+                    vals = (Any[_pg_bind_val(op.data[k]) for k in ks]..., op.id)
                     DBInterface.execute(conn, "UPDATE \"$(td.name)\" SET $sets WHERE \"id\" = \$$(length(ks) + 1)", vals)
                     post = copy(pre)
                     for (k, v) in op.data; post[k] = v; end

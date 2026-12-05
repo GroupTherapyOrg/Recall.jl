@@ -56,12 +56,26 @@ jobs:
             @mutation auth=:public function ci_add(ctx::MutationCtx, title::String)::CiItem
                 return insert!(ctx, CiItem; title=title, done=false)
             end
+            @mutation auth=:public function ci_toggle(ctx::MutationCtx, id::Id{CiItem})::CiItem
+                item = get!(ctx, CiItem, id)
+                return patch!(ctx, item; done=!item.done)
+            end
+            @mutation auth=:public function ci_del(ctx::MutationCtx, id::Id{CiItem})::Nothing
+                return delete!(ctx, CiItem, id)
+            end
             fadd = Recall.get_function_def(Recall.default_registry(), :mutation, :ci_add)
+            ftog = Recall.get_function_def(Recall.default_registry(), :mutation, :ci_toggle)
+            fdel = Recall.get_function_def(Recall.default_registry(), :mutation, :ci_del)
             flist = Recall.get_function_def(Recall.default_registry(), :query, :ci_list)
-            Recall.run_mutation(b, sc, fadd, "persisted-in-sqlite")
+            r1 = Recall.run_mutation(b, sc, fadd, "persisted-in-sqlite")
             qr = Recall.run_query(b, sc, flist)
             @test length(qr.result) == 1
             @test qr.result[1].title == "persisted-in-sqlite"
+            r2 = Recall.run_mutation(b, sc, ftog, r1.result.id)
+            @test r2.result.done == true
+            @test isempty(Recall.run_query(b, sc, flist).result)
+            Recall.run_mutation(b, sc, fdel, r1.result.id)
+            @test Recall.backend_get(b, sc[CiItem], r1.result.id.val) === nothing
             println("RecallSQLiteExt CI check passed!")
           '
 

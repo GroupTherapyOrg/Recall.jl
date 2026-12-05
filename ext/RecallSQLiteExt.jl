@@ -231,7 +231,7 @@ function Recall.backend_commit_occ(
                     pre === nothing && throw(Recall.RecallError(:not_found, "Row $(op.id) not found in $(td.name)"; status = 404))
                     ks = sort(collect(keys(op.data)))
                     sets = join(["\"$k\" = ?" for k in ks], ", ")
-                    vals = Tuple(Any[op.data[k] === nothing ? missing : op.data[k] for k in ks]..., op.id)
+                    vals = (Any[op.data[k] === nothing ? missing : op.data[k] for k in ks]..., op.id)
                     _exec_close!(b.db, "UPDATE \"$(td.name)\" SET $sets WHERE \"id\" = ?", vals)
                     post = copy(pre)
                     for (k, v) in op.data; post[k] = v; end
