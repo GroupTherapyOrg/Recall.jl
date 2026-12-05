@@ -13,7 +13,7 @@ using SHA
 function _compile_wasm_entry(efn, eargs::Tuple, opt_level::Symbol)
     if isdefined(WasmTarget, :Config) && isdefined(WasmTarget, :Entry)
         cfg = WasmTarget.Config(; host_modules = ["recall_db"], opt_level = opt_level)
-        res = WasmTarget.compile(WasmTarget.Entry(efn, eargs), cfg)
+        res = WasmTarget.compile(WasmTarget.Entry(efn, eargs); config = cfg)
         return res isa AbstractVector{UInt8} ? Vector{UInt8}(res) : Vector{UInt8}(res.wasm)
     end
     return Vector{UInt8}(WasmTarget.compile(efn, eargs; host_modules = ["recall_db"], opt_level = opt_level))

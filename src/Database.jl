@@ -381,6 +381,9 @@ function Base.replace!(ctx::MutationCtx, row::T)::T where {T}
     ctx.pending_rows[(td.name, id_str)] = d
     return row
 end
+function Base.replace!(::MutationCtx, ::Pair)
+    throw(RecallError(:invalid_row, "replace! expects a @table row struct, not a Pair"))
+end
 
 """Delete a `@table` record by `Id{T}` or struct instance inside a `@mutation`."""
 function Base.delete!(ctx::MutationCtx, ::Type{T}, id::Id{T})::Nothing where {T}

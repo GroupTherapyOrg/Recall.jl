@@ -1,4 +1,5 @@
 using Test
+using Aqua
 using Recall
 using JSON
 using Dates
@@ -332,4 +333,8 @@ end
         ws = WriteSet()
         @test_throws OccConflictError Recall.backend_commit_occ(backend, TEST_SCHEMA, stale_ver, rs, ws)
     end
+end
+
+@testset "8. Aqua.jl Package Quality" begin
+    Aqua.test_all(Recall)
 end

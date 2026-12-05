@@ -532,13 +532,15 @@ function Recall.mount!(
     base_path::AbstractString = "/_recall",
 )
     bp = rstrip(String(base_path), '/')
-    Therapy.register_host_extension!(Therapy.HostExtension(
-        name = "Recall",
-        host_modules = ["recall"],
-        runtime_js = recall_client_js,
-        phase2_exprs = _recall_phase2_exprs,
-        hydrate_js = _recall_hydrate_js,
-    ))
+    if isdefined(Therapy, :register_host_extension!) && isdefined(Therapy, :HostExtension)
+        Therapy.register_host_extension!(Therapy.HostExtension(
+            name = "Recall",
+            host_modules = ["recall"],
+            runtime_js = recall_client_js,
+            phase2_exprs = _recall_phase2_exprs,
+            hydrate_js = _recall_hydrate_js,
+        ))
+    end
 
     # HTTP middleware for $(bp)/*
     recall_mw = function (handler)

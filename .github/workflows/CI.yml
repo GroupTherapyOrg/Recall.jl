@@ -16,6 +16,7 @@ jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -34,11 +35,11 @@ jobs:
       - uses: julia-actions/julia-runtest@v1
       - name: Verify SQLite extension (RecallSQLiteExt)
         run: |
-          julia --project=. -e '
+          julia --startup-file=no -e '
             using Pkg
             Pkg.activate(; temp=true)
             Pkg.develop(path=".")
-            Pkg.add("SQLite")
+            Pkg.add(["SQLite", "Test"])
             using Recall, SQLite, Test
 
             @table struct CiItem
@@ -62,4 +63,117 @@ jobs:
             @test length(qr.result) == 1
             @test qr.result[1].title == "persisted-in-sqlite"
             println("RecallSQLiteExt CI check passed!")
+          '
+
+  extensions:
+    name: Extensions (Postgres 16, WasmTarget, Therapy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: recall
+          POSTGRES_PASSWORD: recall_ci_password
+          POSTGRES_DB: recall_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.12'
+      - uses: julia-actions/cache@v2
+      - name: Verify Postgres extension (RecallPostgresExt)
+        run: |
+          julia --startup-file=no -e '
+            using Pkg
+            Pkg.activate(; temp=true)
+            Pkg.develop(path=".")
+            Pkg.add(["Postgres", "Test"])
+            using Recall, Postgres, Test
+
+            @table struct PgItem
+                id::Id{PgItem}
+                title::String
+                done::Bool = false
+                @index by_done (done)
+            end
+            sc = Recall.Schema(PgItem)
+            dsn = "postgresql://recall:recall_ci_password@127.0.0.1:5432/recall_test"
+            b = Recall.postgres_backend(dsn, sc)
+
+            @query auth=:public function pg_list(ctx::QueryCtx; only_open::Bool=true)::Vector{PgItem}
+                return query(ctx, PgItem, :by_done; eq=(!only_open,), limit=10)
+            end
+            @mutation auth=:public function pg_add(ctx::MutationCtx, title::String)::PgItem
+                return insert!(ctx, PgItem; title=title, done=false)
+            end
+            @mutation auth=:public function pg_toggle(ctx::MutationCtx, id::Id{PgItem})::PgItem
+                item = get!(ctx, PgItem, id)
+                return patch!(ctx, item; done=!item.done)
+            end
+
+            reg = Recall.default_registry()
+            fadd = Recall.get_function_def(reg, :mutation, :pg_add)
+            ftog = Recall.get_function_def(reg, :mutation, :pg_toggle)
+            flist = Recall.get_function_def(reg, :query, :pg_list)
+
+            r1 = Recall.run_mutation(b, sc, fadd, "persisted-in-postgres")
+            @test r1.result.title == "persisted-in-postgres"
+            @test r1.commit_ver >= 1
+
+            q1 = Recall.run_query(b, sc, flist)
+            @test length(q1.result) == 1
+            @test q1.result[1].id == r1.result.id
+
+            r2 = Recall.run_mutation(b, sc, ftog, r1.result.id)
+            @test r2.result.done == true
+
+            q2 = Recall.run_query(b, sc, flist)
+            @test isempty(q2.result)
+
+            changes = Recall.backend_changes_since(b, Int64(0))
+            @test length(changes) >= 2
+            println("RecallPostgresExt CI check passed! commit_ver=", Recall.backend_version(b))
+          '
+      - name: Verify WasmTarget and Therapy extensions
+        run: |
+          julia --startup-file=no -e '
+            using Pkg
+            Pkg.activate(; temp=true)
+            Pkg.develop(path=".")
+            Pkg.add(["WasmTarget", "Therapy", "Test"])
+            using Recall, WasmTarget, Therapy, Test
+
+            @test Base.get_extension(Recall, :RecallWasmExt) !== nothing
+            @test Base.get_extension(Recall, :RecallTherapyExt) !== nothing
+
+            @table struct EdgeItem
+                id::Id{EdgeItem}
+                title::String
+            end
+            sc = Recall.Schema(EdgeItem)
+            edge_add(a::Int64, b::Int64)::Int64 = a + b
+            out = mktempdir()
+            bundle = Recall.compile_edge_bundle(sc, [(:edge_add, edge_add, (Int64, Int64), "query", "public")], out)
+            wasm = read(joinpath(out, "edge_add.wasm"))
+            @test wasm[1:4] == UInt8[0x00, 0x61, 0x73, 0x6d]
+            @test isfile(joinpath(out, "recall.bundle.json"))
+            @test bundle["format_version"] == 1
+
+            ext = Base.get_extension(Recall, :RecallTherapyExt)
+            js = ext.recall_client_js()
+            @test !isempty(js) && occursin("ModifyQuerySet", js)
+            b = Recall.MemoryBackend(sc)
+            rapp = Recall.RecallApp(b, sc)
+            app = Therapy.App(; title="Recall CI Test")
+            Recall.mount!(app, rapp)
+            @test !isempty(app.middleware)
+            println("RecallWasmExt & RecallTherapyExt CI checks passed!")
           '
